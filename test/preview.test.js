@@ -1,5 +1,8 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   cleanupExpiredPreview,
   cleanupPreview,
@@ -7,6 +10,8 @@ import {
   previewApiEndpoint,
   previewDetails,
   previewExpired,
+  resolveManualPreview,
+  run,
   wranglerConfig,
 } from '../scripts/preview.js';
 import { read } from './helpers.js';
@@ -175,4 +180,96 @@ test('preview workflow uses pull_request_target and does not run PR scripts or W
   assert.doesNotMatch(checkoutSteps, /secrets\.CLOUDFLARE_API_TOKEN/);
   assert.match(workflow, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
   assert.match(read('scripts/preview.js'), /routes: \[\{ pattern: preview\.route, zone_name: PREVIEW_DOMAIN \}\]/);
+});
+
+function eligiblePullRequest() {
+  return {
+    number: 21, state: 'open',
+    base: { ref: 'main', repo: { full_name: process.env.GITHUB_REPOSITORY } },
+    head: { sha: 'a'.repeat(40), repo: { full_name: process.env.GITHUB_REPOSITORY } },
+  };
+}
+
+test('manual redeploy resolves the current same-repository main-targeted head', async () => {
+  globalThis.fetch = async (url) => {
+    assert.equal(new URL(url).pathname, '/repos/danlangford/button.men/pulls/21');
+    return githubResponse(eligiblePullRequest());
+  };
+  assert.deepEqual(await resolveManualPreview('21'), { prNumber: 21, sha: 'a'.repeat(40) });
+  await assert.rejects(resolveManualPreview('21', 'b'.repeat(40)), /head changed/);
+  await assert.rejects(resolveManualPreview('21;echo'), /Invalid pull request number/);
+});
+
+test('manual deployment rejects closed, fork, and non-main PRs before deployment', async () => {
+  const variants = [
+    { state: 'closed' },
+    { head: { ...eligiblePullRequest().head, repo: { full_name: 'fork/button.men' } } },
+    { base: { ...eligiblePullRequest().base, ref: 'other' } },
+  ];
+  for (const variant of variants) {
+    globalThis.fetch = async (url) => {
+      assert.equal(new URL(url).pathname, '/repos/danlangford/button.men/pulls/21');
+      return githubResponse({ ...eligiblePullRequest(), ...variant });
+    };
+    await assert.rejects(resolveManualPreview('21'), /open same-repository PR targeting main/);
+  }
+});
+
+test('workflow_dispatch resolves, deploys the pinned head, and starts a fresh preview deployment', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'manual-preview-test-'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(directory);
+    const bin = path.join(directory, 'node_modules', '.bin');
+    await mkdir(bin, { recursive: true });
+    await writeFile(path.join(bin, 'wrangler'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    Object.assign(process.env, {
+      GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main',
+      GITHUB_OUTPUT: path.join(directory, 'outputs'), PREVIEW_PULL_NUMBER: '21',
+    });
+    const deploymentCalls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      if (parsed.pathname.endsWith('/pulls/21')) return githubResponse(eligiblePullRequest());
+      if (parsed.pathname.endsWith('/workers/routes')) return response([]);
+      if (parsed.pathname.endsWith('/deployments') && init.method === 'POST') {
+        deploymentCalls.push(JSON.parse(init.body));
+        return githubResponse({ id: 42 });
+      }
+      if (parsed.pathname.endsWith('/deployments/42/statuses') && init.method === 'POST') {
+        deploymentCalls.push(JSON.parse(init.body));
+        return githubResponse({ id: 43 });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+    const event = { inputs: { operation: 'deploy', pull_number: '21' } };
+    await run('resolve', event);
+    assert.equal(await readFile(process.env.GITHUB_OUTPUT, 'utf8'), `sha=${'a'.repeat(40)}\n`);
+    process.env.PREVIEW_SHA = 'a'.repeat(40);
+    await run('manual-deploy', event);
+    assert.equal(deploymentCalls[0].ref, process.env.PREVIEW_SHA);
+    assert.equal(deploymentCalls[0].environment, 'preview-pr-21');
+    assert.equal(deploymentCalls[1].state, 'success');
+    assert.equal(deploymentCalls[1].environment_url, 'https://pr21.button.men');
+    assert.equal(previewExpired({ created_at: new Date().toISOString() }, { state: 'success' }), false);
+    process.env.GITHUB_REF = 'refs/heads/untrusted';
+    await assert.rejects(run('manual-deploy', event), /dispatched from main/);
+    assert.equal(deploymentCalls.length, 2);
+  } finally {
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('manual dispatch defaults to teardown and deploy uses trusted main workflow with pinned checkout', () => {
+  const workflow = read('.github/workflows/preview.yml');
+  assert.match(workflow, /default: teardown/);
+  const manual = workflow.split('  manual_deploy:')[1].split('  manual_teardown:')[0];
+  assert.match(manual, /github.ref == 'refs\/heads\/main' && inputs.operation == 'deploy'/);
+  assert.match(manual, /environment: preview/);
+  assert.match(manual, /repository: \$\{\{ github.repository \}\}/);
+  assert.match(manual, /ref: \$\{\{ steps.resolve.outputs.sha \}\}/);
+  assert.ok(manual.indexOf('run: npm ci') < manual.indexOf('path: pr-source'));
+  assert.ok(manual.indexOf('run: node scripts/preview.js resolve') < manual.indexOf('path: pr-source'));
+  assert.match(workflow, /github.ref == 'refs\/heads\/main' && inputs.operation == 'teardown'/);
 });

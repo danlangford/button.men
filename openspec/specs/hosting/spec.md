@@ -31,7 +31,7 @@ The site SHALL NOT need a server that a dev patches or restarts by hand.
 - **THEN** it deploys automatically
 
 ### Requirement: Pull request previews have a temporary address and lifecycle
-Each pull request preview SHALL be available at a distinct, stable hostname that identifies its pull request, such as `pr21.button.men`. It SHALL be available while its pull request is active, but SHALL be torn down after 14 days without new commits, when the pull request is closed or merged, or when an authorized maintainer explicitly triggers teardown. A subsequent push to an open pull request SHALL deploy its preview again.
+Each pull request preview SHALL be available at a distinct, stable hostname that identifies its pull request, such as `pr21.button.men`. It SHALL be available while its pull request is active, but SHALL be torn down after 14 days without new commits or an explicitly triggered deployment, when the pull request is closed or merged, or when an authorized maintainer explicitly triggers teardown. A subsequent push to an open pull request SHALL deploy its preview again.
 
 #### Scenario: Pull request is opened or updated
 - **WHEN** a pull request is opened or updated
@@ -42,7 +42,7 @@ Each pull request preview SHALL be available at a distinct, stable hostname that
 - **THEN** its preview deployment and hostname are removed
 
 #### Scenario: Preview has no new commits for 14 days
-- **WHEN** 14 days pass without a new commit to an open pull request
+- **WHEN** 14 days pass without a new commit or explicitly triggered deployment of an open pull request
 - **THEN** its preview deployment and hostname are removed
 
 #### Scenario: A commit is pushed after inactivity cleanup
@@ -52,3 +52,14 @@ Each pull request preview SHALL be available at a distinct, stable hostname that
 #### Scenario: Preview teardown is explicitly triggered
 - **WHEN** an authorized maintainer triggers teardown for a preview
 - **THEN** that preview deployment and hostname are removed
+
+### Requirement: Authorized manual preview deployment
+An authorized maintainer SHALL be able to explicitly deploy the current head of an open same-repository pull request targeting main at the same preview hostname, refreshing the 14-day inactivity period.
+
+#### Scenario: Preview deployment is explicitly triggered
+- **WHEN** an authorized maintainer requests deployment of an open same-repository pull request targeting main
+- **THEN** the latest pull request commit is deployed at its stable preview hostname and the inactivity period starts again
+
+#### Scenario: Manual deployment is not eligible
+- **WHEN** the requested pull request is closed, from a fork, or targets a branch other than main
+- **THEN** the manual deployment is rejected without changing a preview

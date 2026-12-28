@@ -258,7 +258,7 @@ export async function cleanupExpiredPreview(prNumber, now = Date.now()) {
   const latest = await latestDeployment(prNumber);
   if (!previewExpired(latest?.deployment, latest?.status, now)) return false;
   await removePreview(prNumber);
-  await setDeploymentStatus(latest.deployment.id, 'inactive', 'Preview expired after 14 days without commits');
+  await setDeploymentStatus(latest.deployment.id, 'inactive', 'Preview expired after 14 days without deployment');
   return true;
 }
 
@@ -298,9 +298,47 @@ async function handlePullRequest(event) {
   });
 }
 
+export async function resolveManualPreview(value, expectedSha) {
+  const prNumber = parsePullNumber(value);
+  const repository = requiredEnv('GITHUB_REPOSITORY');
+  const { result: pullRequest } = await githubRequest(repositoryPath(`/pulls/${prNumber}`));
+  if (pullRequest?.number !== prNumber || pullRequest.state !== 'open' ||
+      pullRequest.base?.ref !== 'main' || pullRequest.base?.repo?.full_name !== repository ||
+      pullRequest.head?.repo?.full_name !== repository) {
+    throw new Error('Manual preview requires an open same-repository PR targeting main');
+  }
+  const sha = pullRequest.head.sha;
+  if (!/^[a-f\d]{40,64}$/i.test(sha)) throw new Error('Invalid pull request commit');
+  if (expectedSha !== undefined && sha !== expectedSha) {
+    throw new Error('Pull request head changed; request the preview again');
+  }
+  return { prNumber, sha };
+}
+
 export async function run(command, event) {
   if (command === 'deploy') {
     await handlePullRequest(event);
+  } else if (command === 'resolve' || command === 'manual-deploy') {
+    if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+        process.env.GITHUB_REF !== 'refs/heads/main' ||
+        event.inputs?.operation !== 'deploy') {
+      throw new Error('Manual preview must be dispatched from main with deploy selected');
+    }
+    const value = requiredEnv('PREVIEW_PULL_NUMBER');
+    if (parsePullNumber(value) !== parsePullNumber(event.inputs.pull_number)) {
+      throw new Error('Pull request input does not match dispatch');
+    }
+    const request = await resolveManualPreview(value,
+      command === 'manual-deploy' ? requiredEnv('PREVIEW_SHA') : undefined);
+    if (command === 'resolve') {
+      await appendFile(requiredEnv('GITHUB_OUTPUT'), `sha=${request.sha}\n`);
+    } else {
+      await deployPreview({
+        ...request,
+        sourceDir: path.join(process.cwd(), 'pr-source'),
+        apiTargets: process.env.PREVIEW_API_TARGETS || '',
+      });
+    }
   } else if (command === 'close') {
     await cleanupPreview(event.pull_request.number);
   } else if (command === 'delete') {

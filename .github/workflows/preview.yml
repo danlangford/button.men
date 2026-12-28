@@ -9,9 +9,15 @@ on:
   workflow_dispatch:
     inputs:
       pull_number:
-        description: Pull request number to tear down
+        description: Pull request number
         required: true
         type: number
+      operation:
+        description: Preview operation
+        required: true
+        type: choice
+        default: teardown
+        options: [deploy, teardown]
 
 permissions:
   contents: read
@@ -129,8 +135,59 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
 
+  manual_deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'deploy'
+    runs-on: ubuntu-latest
+    environment: preview
+    concurrency:
+      group: preview-${{ inputs.pull_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - id: resolve
+        name: Resolve open same-repository PR
+        run: node scripts/preview.js resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PULL_NUMBER: ${{ inputs.pull_number }}
+
+      - name: Install trusted locked dependencies
+        run: npm ci
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.resolve.outputs.sha }}
+          path: pr-source
+          persist-credentials: false
+
+      - name: Build preview specifications
+        run: node scripts/build-specs.js pr-source/openspec/specs pr-source/public/specs/specifications.json
+
+      - name: Deploy manually requested preview
+        run: node scripts/preview.js manual-deploy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PULL_NUMBER: ${{ inputs.pull_number }}
+          PREVIEW_SHA: ${{ steps.resolve.outputs.sha }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          PREVIEW_API_TARGETS: ${{ vars.PREVIEW_API_TARGETS }}
+
   manual_teardown:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'teardown'
     runs-on: ubuntu-latest
     environment: preview
     concurrency:
