@@ -231,6 +231,13 @@ test('phone replay keeps tabletop and controls together, with stationary survivi
   const savedLink = await page.getByRole('link', { name: 'Link to this step' }).getAttribute('href');
   const before = await survivor.getAttribute('transform');
   const boardBefore = await board.boundingBox();
+  // Clicking controls below the board can scroll a short viewport. Compare
+  // document coordinates rather than viewport coordinates across frames.
+  const documentBox = () => board.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return { x: rect.x + window.scrollX, y: rect.y + window.scrollY, width: rect.width, height: rect.height };
+  });
+  const boardDocumentBefore = await documentBox();
   const ownDice = await page.locator('.game-spatial-region-bottom .game-spatial-active-dice').boundingBox();
   expect(ownDice.y + ownDice.height).toBeLessThan(812);
   const controls = await page.locator('.game-replay-controls').boundingBox();
@@ -238,7 +245,7 @@ test('phone replay keeps tabletop and controls together, with stationary survivi
   await page.getByRole('button', { name: 'Next step' }).click();
   await expect(page.locator('.game-die-replay-changed[data-owner="alice"].game-spatial-die-active')).toHaveAttribute('aria-label', /rolled 2/);
   await expect(survivor).toHaveAttribute('transform', before);
-  expect(await board.boundingBox()).toEqual(boardBefore);
+  expect(await documentBox()).toEqual(boardDocumentBefore);
   await page.getByRole('button', { name: 'Next step' }).click();
   await expect(page.locator('.game-spatial-die-captured')).toHaveCount(1);
   await expect(page.getByRole('link', { name: 'Take action on buttonweavers.com' })).toBeVisible();
