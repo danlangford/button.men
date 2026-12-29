@@ -50,8 +50,18 @@ export function formatDieRecipe(die) {
 }
 
 function parsedSkills(recipe) {
-  const prefix = recipe.split('(')[0].replace(/=[\d/]+$/, '');
-  return [...prefix].map((code) => skillNames[code]).filter(Boolean);
+  const match = recipe.match(/^(.*?)\([^)]*\)(.*)$/);
+  const codes = match ? match[1] + match[2] : '';
+  return [...codes].map((code) => skillNames[code]).filter(Boolean);
+}
+
+function recipeSides(recipe) {
+  const body = recipe.match(/\(([^)]+)\)/)?.[1] || recipe;
+  const sides = body.split(',').map((part) => {
+    const selected = part.match(/=(\d+)$/);
+    return selected ? Number(selected[1]) : /^\d+$/.test(part) ? Number(part) : null;
+  });
+  return sides.every((side) => side !== null) ? sides.reduce((total, side) => total + side, 0) : null;
 }
 
 export function parseDieNotation(notation) {
@@ -60,12 +70,9 @@ export function parseDieNotation(notation) {
   if (!match) return null;
 
   const recipe = match[1].trim();
-  const sideMatch = recipe.match(/=(\d+)(?=[^=]*$)/) ||
-    recipe.match(/\((\d+)\)[!?]*$/) ||
-    recipe.match(/^(\d+)$/);
   return {
     recipe,
-    sides: sideMatch ? Number(sideMatch[1]) : null,
+    sides: recipeSides(recipe),
     value: /^\d+$/.test(match[2]) ? Number(match[2]) : match[2],
     skillArray: parsedSkills(recipe),
   };
@@ -100,12 +107,20 @@ export function parseAttackMessage(message) {
   return { attackType: match[1], attackers, targets };
 }
 
+// The API and human-readable logs do not identify individual dice. Track a
+// local identity while building snapshots, never by array index or recipe alone.
+const replayIdentity = Symbol('replay die');
+
+function cloneDie(die) {
+  return { ...die, [replayIdentity]: die[replayIdentity] ?? Symbol() };
+}
+
 function clonePlayers(players) {
   return list(players).map((player) => ({
     ...player,
-    activeDieArray: list(player.activeDieArray).map((die) => ({ ...die })),
-    capturedDieArray: list(player.capturedDieArray).map((die) => ({ ...die })),
-    outOfPlayDieArray: list(player.outOfPlayDieArray).map((die) => ({ ...die })),
+    activeDieArray: list(player.activeDieArray).map(cloneDie),
+    capturedDieArray: list(player.capturedDieArray).map(cloneDie),
+    outOfPlayDieArray: list(player.outOfPlayDieArray).map(cloneDie),
   }));
 }
 
@@ -121,194 +136,180 @@ function clearReplayRoles(players) {
   });
 }
 
-function recipeKey(recipe) {
-  return String(recipe ?? '').replace(/^\((.*)\)$/, '$1');
+function recipeKey(die) {
+  return formatDieRecipe(die);
+}
+
+function dieValue(die) {
+  const value = die.value ?? die.currentValue ?? die.roll;
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
+}
+
+function unqualifiedRecipe(recipe) {
+  return recipe.replace(/=\d+/g, '').replace(/^\(([^()]*)\)$/, '$1');
 }
 
 function dieMatches(die, parsed) {
-  const recipe = recipeKey(die.recipe ?? die.originalRecipe);
-  if (recipe && recipe === recipeKey(parsed.recipe)) return true;
-  if (parsed.sides === null) return false;
-  const sides = Number(die.sides ?? die.size ?? die.recipe);
-  if (sides !== parsed.sides) return false;
-  return parsed.skillArray.every((skill) => list(die.skillArray ?? die.skills).includes(skill));
+  const recipe = die.recipe ?? die.originalRecipe;
+  if (recipe !== undefined) {
+    const first = recipeKey(die);
+    const second = recipeKey(parsed);
+    if (first === second) return true;
+    if (unqualifiedRecipe(first) !== unqualifiedRecipe(second)) return false;
+    // The API omits chosen swing/option sizes in recipes, whereas logs include
+    // them (BMDie::get_recipe). Only reconcile when the known sides agree.
+    const firstSides = die.sides ?? die.size ?? recipeSides(first);
+    const secondSides = parsed.sides ?? parsed.size ?? recipeSides(second);
+    return firstSides !== null && secondSides !== null && Number(firstSides) === Number(secondSides);
+  }
+  if (parsed.sides === null || parsed.sides === undefined) return false;
+  const sides = Number(die.sides ?? die.size);
+  const skills = list(die.skillArray ?? die.skills);
+  const expectedSkills = list(parsed.skillArray ?? parsed.skills);
+  return sides === parsed.sides &&
+    skills.length === expectedSkills.length &&
+    expectedSkills.every((skill) => skills.includes(skill));
 }
 
-function findDice(player, parsedDice, includeCaptured = true) {
+// BMGameAction::messageAttacker and messageDefender describe each participating
+// die in order; reroll clauses additionally tell us its exact starting value.
+function attackTransitions(attack, message) {
+  const makeTransition = (before) => ({ before, after: { ...before }, captured: false });
+  const roles = {
+    attacker: attack.attackers.map(makeTransition),
+    defender: attack.targets.map(makeTransition),
+  };
+  const described = new Set();
+  for (const match of message.matchAll(/(?:^|;)\s*(Attacker|Defender)\s+(\S+)\s+([^;]*)/gi)) {
+    const [, role, recipe, detail] = match;
+    const reroll = detail.match(/\brerolled\s+(\d+)\s*=>\s*(\d+)/i);
+    const changed = detail.match(/\brecipe changed (?:from\s+\S+\s+)?to\s+(\S+)/i);
+    const candidates = roles[role.toLowerCase()].filter((item) =>
+      dieMatches(item.before, { recipe }) &&
+      (!reroll || dieValue(item.before) === Number(reroll[1])));
+    let item = candidates.find((candidate) => !described.has(candidate));
+    // Older/abbreviated logs can describe different effects in separate clauses.
+    if (!item && candidates.length === 1) item = candidates[0];
+    if (!item) continue;
+    described.add(item);
+    if (changed) {
+      const newRecipe = changed[1].replace(/,$/, '');
+      item.after = parseDieNotation(newRecipe + ':' + item.after.value) || item.after;
+    }
+    if (reroll) item.after.value = Number(reroll[2]);
+    if (/\bwas captured\b/i.test(detail)) item.captured = true;
+  }
+  return roles;
+}
+
+function setDieNotation(die, parsed) {
+  if (!dieMatches(die, parsed)) {
+    die.recipe = parsed.recipe;
+    die.sides = parsed.sides;
+    die.skillArray = parsed.skillArray;
+  }
+  if (die.recipe === undefined) die.recipe = parsed.recipe;
+  if (parsed.sides !== null && !die.sides && !die.size) die.sides = parsed.sides;
+  if (!list(die.skillArray ?? die.skills).length && parsed.skillArray?.length) {
+    die.skillArray = parsed.skillArray;
+  }
+  die.value = parsed.value;
+}
+
+function createDie(parsed) {
+  return cloneDie({ ...parsed, properties: [] });
+}
+
+// Assign every exact recipe+roll match before considering a fallback, and use
+// a die at most once. A unique recipe-only fallback is an approximation, not
+// a license to change every die of that recipe.
+function matchParticipants(transitions, phase, groupFor) {
   const used = new Set();
-  return parsedDice.map((parsed) => {
-    const groups = [player.activeDieArray, ...(includeCaptured ? [player.capturedDieArray] : [])];
-    for (const group of groups) {
-      const index = group.findIndex((die) => !used.has(die) && dieMatches(die, parsed));
-      if (index !== -1) {
-        const die = group[index];
-        used.add(die);
-        return { die, group, index, parsed };
-      }
+  const matches = transitions.map((transition) => ({
+    transition,
+    group: groupFor(transition),
+    parsed: transition[phase],
+    die: null,
+  }));
+  for (const match of matches) {
+    const die = match.group.find((candidate) =>
+      !used.has(candidate) && dieMatches(candidate, match.parsed) &&
+      dieValue(candidate) === dieValue(match.parsed));
+    if (die) {
+      used.add(die);
+      match.die = die;
     }
-    return { die: null, parsed };
-  });
-}
-
-function restoreDice(player, parsedDice) {
-  const restored = [];
-  for (const match of findDice(player, parsedDice)) {
-    let die = match.die;
-    if (die && match.group === player.capturedDieArray) {
-      player.capturedDieArray.splice(match.index, 1);
-      player.activeDieArray.push(die);
-    }
-    if (!die) {
-      die = {
-        recipe: match.parsed.recipe,
-        sides: match.parsed.sides,
-        skillArray: match.parsed.skillArray,
-        properties: [],
-      };
-      player.activeDieArray.push(die);
-    } else {
-      die.value = match.parsed.value;
-      if (match.parsed.sides !== null && !die.sides && !die.size) die.sides = match.parsed.sides;
-      if (!die.recipe) die.recipe = match.parsed.recipe;
-      if (!list(die.skillArray).length && match.parsed.skillArray.length) {
-        die.skillArray = match.parsed.skillArray;
-      }
-      die.properties = list(die.properties).filter((property) => property !== 'WasJustCaptured');
-    }
-    die.replayRole = match.parsed.replayRole;
-    restored.push(die);
   }
-  return restored;
-}
-
-function markDice(player, parsedDice, role) {
-  findDice(player, parsedDice).forEach(({ die }) => {
-    if (die) die.replayRole = role;
-  });
-}
-
-function loggedAttackResults(message) {
-  const rerolls = [];
-  const captures = [];
-  const recipeChanges = [];
-  for (const match of message.matchAll(/\b(Attacker|Defender)\s+(\S+)(?:(?!;).)*?\brerolled\s+(\d+)\s*=>\s*(\d+)/gi)) {
-    rerolls.push({
-      role: match[1].toLowerCase(),
-      recipe: match[2],
-      from: Number(match[3]),
-      to: Number(match[4]),
-    });
-  }
-  for (const match of message.matchAll(/\bDefender\s+(\S+)(?:(?!;).)*?\bwas captured\b/gi)) {
-    captures.push(match[1]);
-  }
-  for (const match of message.matchAll(/\b(Attacker|Defender)\s+(\S+)\s+recipe changed (?:from\s+\S+\s+)?to\s+(\S+)/gi)) {
-    recipeChanges.push({ role: match[1].toLowerCase(), from: match[2], to: match[3].replace(/,$/, '') });
-  }
-  return { rerolls, captures, recipeChanges };
-}
-
-function changedRecipe(results, role, recipe) {
-  return results.recipeChanges.find((change) =>
-    change.role === role && recipeKey(change.from) === recipeKey(recipe))?.to;
-}
-
-function capturedTargets(attack, captureRecipes) {
-  const used = new Set();
-  return new Set(captureRecipes.map((recipe) => {
-    const target = attack.targets.find((die) =>
-      !used.has(die) && recipeKey(die.recipe) === recipeKey(recipe));
-    if (target) used.add(target);
-    return target;
-  }).filter(Boolean));
-}
-
-function takeActiveDie(player, parsed) {
-  const index = player.activeDieArray.findIndex((die) => dieMatches(die, parsed));
-  return index < 0 ? null : player.activeDieArray.splice(index, 1)[0];
-}
-
-function takeCapturedDie(player, parsed) {
-  const index = player.capturedDieArray.findIndex((die) => dieMatches(die, parsed));
-  return index < 0 ? null : player.capturedDieArray.splice(index, 1)[0];
-}
-
-function restoreTargetDice(attacker, defender, parsedDice, captured, results) {
-  const used = new Set();
-  return parsedDice.map((parsed) => {
-    let die = null;
-    let restoredTransformed = false;
-    if (captured.has(parsed)) {
-      die = takeCapturedDie(attacker, parsed);
-      const resultRecipe = changedRecipe(results, 'defender', parsed.recipe);
-      if (!die && resultRecipe) {
-        die = takeCapturedDie(attacker, { ...parsed, recipe: resultRecipe });
-        restoredTransformed = Boolean(die);
-      }
+  for (const match of matches) {
+    if (match.die) continue;
+    const candidates = match.group.filter((die) => !used.has(die) && dieMatches(die, match.parsed));
+    if (candidates.length === 1) {
+      match.die = candidates[0];
+      match.approximate = true;
+      used.add(match.die);
     }
-    if (!die) {
-      const index = defender.activeDieArray.findIndex((candidate) =>
-        !used.has(candidate) && dieMatches(candidate, parsed));
-      if (index >= 0) die = defender.activeDieArray.splice(index, 1)[0];
-    }
-    if (!die) {
-      die = {
-        recipe: parsed.recipe,
-        sides: parsed.sides,
-        skillArray: parsed.skillArray,
-        properties: [],
-      };
-    }
-    used.add(die);
-    if (restoredTransformed) die.recipe = parsed.recipe;
-    die.value = parsed.value;
-    die.properties = list(die.properties).filter((property) => property !== 'WasJustCaptured');
-    defender.activeDieArray.push(die);
-    return die;
-  });
+  }
+  return matches;
 }
 
-function applyAttackResult(players, playerIndex, targetIndex, attack, results, captured) {
+function moveDie(die, from, to) {
+  if (from === to) return;
+  from.splice(from.indexOf(die), 1);
+  to.push(die);
+}
+
+function clearCaptureFlag(die) {
+  die.properties = list(die.properties).filter((property) => property !== 'WasJustCaptured');
+}
+
+function locateAttack(players, playerIndex, targetIndex, attack, message, phase) {
   const attacker = players[playerIndex];
   const defender = players[targetIndex];
-  const capturedDice = [];
-  for (const parsed of captured) {
-    let die = takeActiveDie(defender, parsed);
-    const resultRecipe = changedRecipe(results, 'defender', parsed.recipe);
-    if (!die) die = attacker.capturedDieArray.find((candidate) =>
-      dieMatches(candidate, parsed) || (resultRecipe && dieMatches(candidate, { ...parsed, recipe: resultRecipe }))) || null;
-    if (!die) {
-      die = {
-        recipe: parsed.recipe,
-        sides: parsed.sides,
-        skillArray: parsed.skillArray,
-        properties: [],
-      };
+  const transitions = attackTransitions(attack, message);
+  const attackers = matchParticipants(transitions.attacker, phase, () => attacker.activeDieArray);
+  const targets = matchParticipants(transitions.defender, phase, (item) =>
+    phase === 'after' && item.captured ? attacker.capturedDieArray : defender.activeDieArray);
+  let approximate = false;
+  for (const match of [...attackers, ...targets]) {
+    if (!match.die) {
+      match.die = createDie(match.parsed);
+      match.group.push(match.die);
+      approximate = true;
     }
-    die.recipe = resultRecipe || die.recipe || parsed.recipe;
-    die.value = parsed.value;
-    die.properties = [...list(die.properties).filter((property) => property !== 'WasJustCaptured'), 'WasJustCaptured'];
-    if (!attacker.capturedDieArray.includes(die)) attacker.capturedDieArray.push(die);
-    capturedDice.push(die);
+    if (match.approximate) approximate = true;
+    setDieNotation(match.die, match.parsed);
   }
+  return { attackers, targets, approximate };
+}
 
-  const usedRerollDice = new Set();
-  for (const reroll of results.rerolls) {
-    const player = reroll.role === 'attacker' ? attacker : defender;
-    const parsedDice = reroll.role === 'attacker' ? attack.attackers : attack.targets;
-    const parsed = parsedDice.find((die) =>
-      !usedRerollDice.has(die) &&
-      recipeKey(die.recipe) === recipeKey(reroll.recipe) &&
-      die.value === reroll.from);
-    if (!parsed) continue;
-    usedRerollDice.add(parsed);
-    const die = reroll.role === 'defender' && captured.has(parsed)
-      ? capturedDice.find((candidate) => dieMatches(candidate, parsed) ||
-        dieMatches(candidate, { ...parsed, recipe: changedRecipe(results, 'defender', parsed.recipe) }))
-      : findDice(player, [parsed], true)[0].die;
-    if (die) die.value = reroll.to;
+function transitionPlayers(players, playerIndex, targetIndex, participants, phase) {
+  const copy = clonePlayers(players);
+  clearReplayRoles(copy);
+  const attacker = copy[playerIndex];
+  const defender = copy[targetIndex];
+  for (const [matches, role] of [[participants.attackers, 'attacker'], [participants.targets, 'target']]) {
+    for (const match of matches) {
+      const player = role === 'attacker' ? attacker : defender;
+      const from = match.transition.captured && phase === 'before'
+        ? attacker.capturedDieArray : player.activeDieArray;
+      const die = from.find((candidate) => candidate[replayIdentity] === match.die[replayIdentity]);
+      setDieNotation(die, match.transition[phase]);
+      clearCaptureFlag(die);
+      if (match.transition.captured && phase === 'after') {
+        moveDie(die, from, attacker.capturedDieArray);
+        die.properties.push('WasJustCaptured');
+      } else if (match.transition.captured && phase === 'before') {
+        moveDie(die, from, defender.activeDieArray);
+      }
+      die.replayRole = phase === 'before' ? role : 'changed';
+    }
   }
-  return capturedDice;
+  return copy;
+}
+
+function markParticipants(participants, phase) {
+  participants.attackers.forEach(({ die }) => { die.replayRole = phase === 'before' ? 'attacker' : 'changed'; });
+  participants.targets.forEach(({ die }) => { die.replayRole = phase === 'before' ? 'target' : 'changed'; });
 }
 
 function roundBoundaryIndex(entries, roundNumber) {
@@ -346,7 +347,7 @@ function initialRoundPlayers(entry, currentPlayers) {
     const match = message.match(new RegExp(`${escapedName} rolled \\[([^\\]]*)\\]`, 'i'));
     const dice = match ? parseDice(match[1]) : null;
     if (!dice) return null;
-    player.activeDieArray = dice.map((die) => ({ ...die, properties: [] }));
+    player.activeDieArray = dice.map((die) => createDie(die));
     player.capturedDieArray = [];
     player.outOfPlayDieArray = [];
   }
@@ -407,39 +408,66 @@ function buildRoundForward(entries, initialPlayers, roundNumber) {
 
     const beforePlayers = clonePlayers(state);
     clearReplayRoles(beforePlayers);
-    const results = loggedAttackResults(entry.message);
-    const captured = capturedTargets(entry.attack, results.captures);
-    const attackers = restoreDice(beforePlayers[playerIndex], entry.attack.attackers);
-    const targets = restoreTargetDice(
-      beforePlayers[playerIndex],
-      beforePlayers[targetIndex],
-      entry.attack.targets,
-      captured,
-      results,
-    );
-    attackers.forEach((die) => { die.replayRole = 'attacker'; });
-    targets.forEach((die) => { die.replayRole = 'target'; });
+    const participants = locateAttack(beforePlayers, playerIndex, targetIndex, entry.attack, entry.message, 'before');
+    markParticipants(participants, 'before');
     steps.push({
       type: 'attack', player: entry.player, playerIndex, targetIndex,
       attackType: entry.attack.attackType, message: entry.message,
       timestamp: entry.timestamp, logIndex: entry.originalIndex, players: beforePlayers, roundNumber,
-      replayId: `${entry.replayEntryKey}-attack`,
+      replayId: `${entry.replayEntryKey}-attack`, approximateStep: participants.approximate,
     });
 
-    const afterPlayers = clonePlayers(beforePlayers);
-    clearReplayRoles(afterPlayers);
-    const capturedDice = applyAttackResult(afterPlayers, playerIndex, targetIndex, entry.attack, results, captured);
-    markDice(afterPlayers[playerIndex], entry.attack.attackers, 'changed');
-    markDice(afterPlayers[targetIndex], entry.attack.targets, 'changed');
-    capturedDice.forEach((die) => { die.replayRole = 'changed'; });
+    const afterPlayers = transitionPlayers(beforePlayers, playerIndex, targetIndex, participants, 'after');
     steps.push({
       type: 'result', player: entry.player, message: entry.message,
       timestamp: entry.timestamp, logIndex: entry.originalIndex, players: afterPlayers, roundNumber,
-      replayId: `${entry.replayEntryKey}-result`,
+      replayId: `${entry.replayEntryKey}-result`, approximateStep: participants.approximate,
     });
     state = afterPlayers;
   }
   return steps;
+}
+
+function assignRoundSlots(steps, currentState, initial) {
+  if (!steps.length) return;
+  const displayPlayers = (step) => step.type === 'current' ? currentState : step.players;
+  const activeSlots = currentState.map(() => new Map());
+  const capturedSlots = currentState.map(() => new Map());
+  const first = displayPlayers(steps[0]);
+  function add(slotMap, die) {
+    const identity = die[replayIdentity];
+    if (!slotMap.has(identity)) slotMap.set(identity, slotMap.size);
+  }
+  activeSlots.forEach((slotMap, playerIndex) => {
+    const active = first[playerIndex].activeDieArray;
+    if (initial) {
+      const logged = initial[playerIndex].activeDieArray.map((die) => ({ before: die }));
+      const matches = matchParticipants(logged, 'before', () => active);
+      for (const { die } of matches) if (die) add(slotMap, die);
+    }
+    // When the initial rolls are absent, use a canonical presentation order
+    // from the earliest reconstructed frame, not the API's shrinking order.
+    active.slice().sort((firstDie, secondDie) =>
+      recipeKey(firstDie).localeCompare(recipeKey(secondDie)) ||
+      String(dieValue(firstDie)).localeCompare(String(dieValue(secondDie)), 'en', { numeric: true }))
+      .forEach((die) => add(slotMap, die));
+    for (const step of steps) {
+      const player = displayPlayers(step)[playerIndex];
+      player.activeDieArray.forEach((die) => add(slotMap, die));
+      player.capturedDieArray.forEach((die) => add(capturedSlots[playerIndex], die));
+    }
+  });
+  const counts = activeSlots.map((slotMap) => slotMap.size);
+  const maxCaptured = Math.max(0, ...counts, ...capturedSlots.map((slotMap) => slotMap.size));
+  for (const step of steps) {
+    step.activeSlotCounts = counts;
+    step.maxCaptured = maxCaptured;
+    const players = displayPlayers(step);
+    step.activeSlots = players.map((player, index) =>
+      player.activeDieArray.map((die) => activeSlots[index].get(die[replayIdentity])));
+    step.capturedSlots = players.map((player, index) =>
+      player.capturedDieArray.map((die) => capturedSlots[index].get(die[replayIdentity])));
+  }
 }
 
 export function buildReplaySteps(actionLog, currentPlayers, roundNumber) {
@@ -465,7 +493,8 @@ export function buildReplaySteps(actionLog, currentPlayers, roundNumber) {
       .map((step) => ({ ...step, approximateRound: !loggedInitial })));
   }
 
-  let state = clonePlayers(currentPlayers);
+  const currentState = clonePlayers(currentPlayers);
+  let state = currentState;
   const reversedSteps = [];
   const addEventStep = (entry) => {
     const players = clonePlayers(state);
@@ -495,12 +524,8 @@ export function buildReplaySteps(actionLog, currentPlayers, roundNumber) {
 
     const afterPlayers = clonePlayers(state);
     clearReplayRoles(afterPlayers);
-    const results = loggedAttackResults(entry.message);
-    const captured = capturedTargets(entry.attack, results.captures);
-    const capturedDice = applyAttackResult(afterPlayers, playerIndex, targetIndex, entry.attack, results, captured);
-    markDice(afterPlayers[playerIndex], entry.attack.attackers, 'changed');
-    markDice(afterPlayers[targetIndex], entry.attack.targets, 'changed');
-    capturedDice.forEach((die) => { die.replayRole = 'changed'; });
+    const participants = locateAttack(afterPlayers, playerIndex, targetIndex, entry.attack, entry.message, 'after');
+    markParticipants(participants, 'after');
     reversedSteps.push({
       type: 'result',
       player: entry.player,
@@ -508,21 +533,11 @@ export function buildReplaySteps(actionLog, currentPlayers, roundNumber) {
       timestamp: entry.timestamp,
       logIndex: entry.originalIndex,
       replayId: `${entry.replayEntryKey}-result`,
+      approximateStep: participants.approximate,
       players: afterPlayers,
     });
 
-    const beforePlayers = clonePlayers(afterPlayers);
-    clearReplayRoles(beforePlayers);
-    const attackers = restoreDice(beforePlayers[playerIndex], entry.attack.attackers);
-    const targets = restoreTargetDice(
-      beforePlayers[playerIndex],
-      beforePlayers[targetIndex],
-      entry.attack.targets,
-      captured,
-      results,
-    );
-    attackers.forEach((die) => { die.replayRole = 'attacker'; });
-    targets.forEach((die) => { die.replayRole = 'target'; });
+    const beforePlayers = transitionPlayers(afterPlayers, playerIndex, targetIndex, participants, 'before');
     reversedSteps.push({
       type: 'attack',
       player: entry.player,
@@ -533,16 +548,30 @@ export function buildReplaySteps(actionLog, currentPlayers, roundNumber) {
       timestamp: entry.timestamp,
       logIndex: entry.originalIndex,
       replayId: `${entry.replayEntryKey}-attack`,
+      approximateStep: participants.approximate,
       players: beforePlayers,
     });
     state = beforePlayers;
   }
 
-  return [
+  const latestRound = Number(roundNumber) || null;
+  const steps = [
     ...earlierSteps,
-    ...addRoundMetadata(reversedSteps.reverse(), Number(roundNumber) || null),
-    { type: 'current', players: currentPlayers, roundNumber: Number(roundNumber) || null },
+    ...addRoundMetadata(reversedSteps.reverse(), latestRound),
+    { type: 'current', players: currentPlayers, roundNumber: latestRound },
   ];
+
+  // Slot identities are only for presentation, and stay fixed across a full
+  // round. Match the initial roll order from the log when available so slots
+  // also remain predictable after the API removes a captured die.
+  const roundEntries = [...completedRoundSegments(earlierEntries),
+    { roundNumber: latestRound, entries: replayEntries }];
+  for (const segment of roundEntries) {
+    const roundSteps = steps.filter((step) => step.roundNumber === segment.roundNumber);
+    const initial = segment.entries.map((entry) => initialRoundPlayers(entry, currentPlayers)).find(Boolean);
+    assignRoundSlots(roundSteps, currentState, initial);
+  }
+  return steps;
 }
 
 export function buildCapturedHistory(actionLog, players, throughLogIndex = Infinity, roundNumber, includeThroughEntry = true) {
@@ -581,22 +610,11 @@ export function buildCapturedHistory(actionLog, players, throughLogIndex = Infin
     const targetIndex = playerList.findIndex((_, index) => index !== playerIndex);
     if (playerIndex < 0 || targetIndex < 0) continue;
 
-    const results = loggedAttackResults(entry.message);
-    const captured = capturedTargets(attack, results.captures);
-    const used = new Set();
-    for (const parsed of attack.targets) {
-      if (!captured.has(parsed)) continue;
-      const reroll = results.rerolls.find((result) =>
-        result.role === 'defender' &&
-        !used.has(result) &&
-        recipeKey(result.recipe) === recipeKey(parsed.recipe) &&
-        result.from === parsed.value);
-      if (reroll) used.add(reroll);
+    const { defender } = attackTransitions(attack, entry.message);
+    for (const transition of defender) {
+      if (!transition.captured) continue;
       history[playerIndex].push({
-        recipe: parsed.recipe,
-        sides: parsed.sides,
-        value: reroll?.to ?? parsed.value,
-        skillArray: parsed.skillArray,
+        ...transition.after,
         properties: ['WasJustCaptured'],
         originalPlayerIndex: targetIndex,
         capturedByIndex: playerIndex,

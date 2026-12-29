@@ -1,6 +1,6 @@
 import { gameUrl } from './games.js';
 import { renderDiceBoard } from './dice-board.js';
-import { buildCapturedHistory, buildReplaySteps, formatDieRecipe } from './game-replay.js';
+import { buildReplaySteps, formatDieRecipe } from './game-replay.js';
 import { profileUrl } from './links.js';
 
 const value = (object, ...keys) => keys.reduce((result, key) => result ?? object?.[key], undefined);
@@ -16,7 +16,7 @@ function list(value) {
   return Array.isArray(value) ? value : [];
 }
 
-function playerScoreText(player, maxWins) {
+function playerScoreText(player, maxWins, isHistory) {
   const scores = player.gameScoreArray;
   const wlt = Array.isArray(scores)
     ? scores.join('/')
@@ -24,13 +24,13 @@ function playerScoreText(player, maxWins) {
       ? [scores.W ?? 0, scores.L ?? 0, scores.D ?? 0].join('/')
       : '–/–/–';
   const sideScore = Number(player.sideScore) > 0 ? `+${player.sideScore}` : player.sideScore ?? 0;
-  return `Score: ${player.roundScore ?? 0} (${sideScore} sides) · W/L/T: ${wlt} (${maxWins ?? '—'})`;
+  return `${isHistory ? 'Current score' : 'Score'}: ${player.roundScore ?? 0} (${sideScore} sides) · W/L/T: ${wlt} (${maxWins ?? '—'})`;
 }
 
-function renderPlayer(document, player, active, initiative, position, maxWins) {
+function renderPlayer(document, player, active, initiative, position, maxWins, isHistory) {
   const button = player.button || {};
-  const card = text(document, 'article', '', `game-player card p-3 game-player-${position}`);
-  const heading = text(document, player.playerName ? 'a' : 'h2', player.playerName || `Player ${position + 1}`, 'h3 mb-1');
+  const card = text(document, 'article', '', `game-player card p-2 game-player-${position}`);
+  const heading = text(document, player.playerName ? 'a' : 'h2', player.playerName || `Player ${position + 1}`, 'h5 mb-1');
   if (player.playerName) heading.href = profileUrl(player.playerName);
   card.append(heading);
   card.append(text(document, 'div', button.name || 'Unnamed button', 'fw-semibold'));
@@ -40,7 +40,7 @@ function renderPlayer(document, player, active, initiative, position, maxWins) {
   const outOfPlay = list(player.outOfPlayDieArray)
     .map((die) => `${value(die, 'value', 'currentValue', 'roll') ?? '—'}·${formatDieRecipe(die)}`);
   if (outOfPlay.length) card.append(text(document, 'div', `Dice out of play: ${outOfPlay.join(', ')}`, 'small text-body-secondary'));
-  card.append(text(document, 'div', playerScoreText(player, maxWins), 'small d-block'));
+  card.append(text(document, 'div', playerScoreText(player, maxWins, isHistory), 'small d-block'));
   if (active) card.append(text(document, 'span', 'Active player', 'badge text-bg-primary mt-2 me-1'));
   if (initiative) card.append(text(document, 'span', 'Initiative', 'badge text-bg-warning mt-2'));
   return card;
@@ -160,8 +160,9 @@ export function renderGameView(root, data, replayOptions = {}) {
     neutralPlayerColor: replayOptions.colorPreferences?.neutral_color_a || '#cccccc',
   };
   const board = text(document, 'div', '', 'game-board');
-  const controls = text(document, 'div', '', 'd-flex flex-wrap justify-content-between gap-2 mb-3');
+  const controls = text(document, 'div', '', 'game-heading d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2');
   controls.append(text(document, 'h1', `Game ${data.gameId}`, 'h3 mb-0'));
+  controls.append(text(document, 'span', `${data.gameState || 'Game'} · Round ${data.roundNumber ?? '—'}`, 'small text-body-secondary'));
   const flip = text(document, 'button', 'Flip orientation', 'btn btn-sm btn-outline-secondary');
   flip.type = 'button';
   flip.addEventListener('click', () => {
@@ -169,12 +170,11 @@ export function renderGameView(root, data, replayOptions = {}) {
     renderBoard();
   });
   controls.append(flip);
-  const action = text(document, 'a', 'Take action on buttonweavers.com', 'btn btn-sm btn-primary');
+  const action = text(document, 'a', 'Take action on buttonweavers.com', 'btn btn-sm btn-primary mt-2');
   action.href = gameUrl(data.gameId);
   action.target = '_blank';
   action.rel = 'noopener';
-  controls.append(action);
-  const replayControls = text(document, 'div', '', 'd-flex flex-wrap align-items-center gap-2 mb-2');
+  const replayControls = text(document, 'div', '', 'game-replay-controls d-flex flex-wrap align-items-center gap-2 mt-2 mb-2');
   const previous = text(document, 'button', 'Previous step', 'btn btn-sm btn-outline-primary');
   previous.type = 'button';
   const next = text(document, 'button', 'Next step', 'btn btn-sm btn-outline-primary');
@@ -210,11 +210,11 @@ export function renderGameView(root, data, replayOptions = {}) {
   }
   root.append(
     controls,
-    text(document, 'p', `${data.gameState || 'Game'} · Round ${data.roundNumber ?? '—'}`, 'text-body-secondary'),
-    replayControls,
-    replayStatus,
-    replayNotice,
     board,
+    replayStatus,
+    replayControls,
+    action,
+    replayNotice,
   );
   let highlightActivity = () => {};
   function playerIndexAt(slot) {
@@ -223,13 +223,15 @@ export function renderGameView(root, data, replayOptions = {}) {
   }
   function playerAt(slot) {
     const index = playerIndexAt(slot);
+    const isHistory = selectedStep.type !== 'current';
     return renderPlayer(
       document,
       viewPlayers[index],
-      data.activePlayerIdx === index,
-      data.playerWithInitiativeIdx === index,
+      !isHistory && data.activePlayerIdx === index,
+      !isHistory && data.playerWithInitiativeIdx === index,
       slot,
       data.maxWins,
+      isHistory,
     );
   }
   const renderBoard = () => {
@@ -241,6 +243,12 @@ export function renderGameView(root, data, replayOptions = {}) {
         neutralOpponentColor: colorPreferences.neutralOpponentColor,
         neutralPlayerColor: colorPreferences.neutralPlayerColor,
         attackType: selectedStep.type === 'attack' ? selectedStep.attackType : null,
+        activeSlots: selectedStep.activeSlots,
+        activeSlotCounts: selectedStep.activeSlotCounts,
+        // Reserve the pile and all active slots for the whole round, rather
+        // than changing the frame's width each time another die is captured.
+        maxCaptured: selectedStep.maxCaptured,
+        capturedSlots: selectedStep.capturedSlots,
       }),
       playerAt(0),
     );
@@ -249,45 +257,15 @@ export function renderGameView(root, data, replayOptions = {}) {
     stepIndex = nextStepIndex;
     const step = replaySteps[stepIndex];
     selectedStep = step;
-    const throughLogIndex = step.type === 'current' ? Infinity : step.logIndex;
-    const capturedHistory = buildCapturedHistory(
-      data.gameActionLog,
-      players,
-      throughLogIndex,
-      step.roundNumber,
-      step.type !== 'attack',
-    );
-    if (step.type === 'result') {
-      capturedHistory.forEach((captures) => captures.forEach((die) => {
-        if (die.logIndex === step.logIndex) die.replayRole = 'changed';
-      }));
-    }
-    if (step.type === 'current') {
-      players.forEach((player, index) => {
-        const currentCaptures = list(player.capturedDieArray);
-        const counts = new Map();
-        capturedHistory[index].forEach((die) => {
-          const key = `${die.recipe}:${die.value}`;
-          counts.set(key, (counts.get(key) || 0) + 1);
-        });
-        currentCaptures.forEach((die) => {
-          const key = `${value(die, 'recipe', 'originalRecipe')}:${value(die, 'value', 'currentValue', 'roll')}`;
-          const count = counts.get(key) || 0;
-          if (count < currentCaptures.filter((candidate) =>
-            `${value(candidate, 'recipe', 'originalRecipe')}:${value(candidate, 'value', 'currentValue', 'roll')}` === key).length) {
-            capturedHistory[index].push({
-              ...die,
-              originalPlayerIndex: 1 - index,
-              capturedByIndex: index,
-            });
-            counts.set(key, count + 1);
-          }
-        });
-      });
-    }
+    // Captures are part of the same snapshot as active dice. Never layer a
+    // second log-derived capture list on top of the authoritative live data.
     viewPlayers = step.players.map((player, index) => ({
       ...player,
-      replayCapturedDieArray: capturedHistory[index],
+      replayCapturedDieArray: list(player.capturedDieArray).map((die) => ({
+        ...die,
+        originalPlayerIndex: 1 - index,
+        capturedByIndex: index,
+      })),
     }));
     highlightActivity(step.logIndex);
     renderBoard();
@@ -304,9 +282,9 @@ export function renderGameView(root, data, replayOptions = {}) {
           ? 'Attack result'
           : step.message;
       const roundText = Number.isFinite(step.roundNumber) ? `Round ${step.roundNumber} · ` : '';
-      const approximation = step.approximateRound ? 'Approximate setup · ' : '';
+      const approximation = step.approximateRound ? 'Approximate setup · ' : step.approximateStep ? 'Approximate dice · ' : '';
       replayStatus.textContent = `History · ${roundText}${approximation}${attackText} · step ${stepIndex + 1} of ${currentStepIndex}`;
-    } else if (!invalidStep) {
+    } else if (!invalidStep || updateHash) {
       replayStatus.textContent = 'Current game state.';
     }
     const gameHash = `#game?gameId=${encodeURIComponent(data.gameId)}`;

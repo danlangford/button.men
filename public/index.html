@@ -17,7 +17,7 @@
   <style>
     .forum-post-body { white-space: pre-wrap; }
     .navbar-controls { min-width: 0; }
-    .game-board { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+    .game-board { display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; }
     .game-spatial-board {
       display: block;
       width: 100%;
@@ -25,7 +25,7 @@
       max-height: 72vh;
       border: 1px solid #70472d;
       border-radius: .75rem;
-      background: #31564c;
+      background: linear-gradient(180deg, #28443d, #31564c 52%, #3a6256);
     }
     .game-spatial-region-background { fill: rgb(10 35 31 / 28%); stroke: rgb(255 255 255 / 24%); stroke-width: 2; }
     .game-spatial-player-name,
@@ -62,6 +62,14 @@
         overflow-wrap: anywhere;
       }
       .game-player { min-width: 0; }
+      main:has(#game-view:not([hidden])) { padding-top: .75rem !important; }
+      .game-heading { gap: .4rem !important; }
+      .game-heading h1 { font-size: 1.15rem; }
+      .game-board { gap: .25rem; }
+      .game-player { font-size: .85rem; line-height: 1.35; }
+      .game-player .h5 { font-size: 1rem; margin-bottom: 0 !important; }
+      .game-player .badge { margin-top: .25rem !important; }
+      .game-replay-controls .btn { flex: 1 1 auto; }
       .game-spatial-board { max-height: none; }
       .game-event { overflow-wrap: anywhere; }
     }

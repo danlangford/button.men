@@ -119,3 +119,29 @@ test('dice board: captured dice sit in a column to the right of the active dice'
   assert.equal(captured.length, 2);
   assert.ok(captured.every((die) => translateX(die) > Number(pileBackground.getAttribute('x'))));
 });
+
+
+test('dice board: fixed round slots keep surviving dice and captured piles in place', () => {
+  const alice = { playerName: 'alice', activeDieArray: [{ sides: 6, value: 2 }, { sides: 8, value: 3 }] };
+  const bob = { playerName: 'bob', activeDieArray: [{ sides: 4, value: 1 }, { sides: 10, value: 7 }] };
+  const options = { activeSlotCounts: [2, 2], maxCaptured: 2 };
+  const render = (players, activeSlots, capturedSlots) => renderDiceBoard(svgDocument(), players, {
+    ...options, activeSlots, capturedSlots,
+  });
+  const before = render([alice, bob], [[0, 1], [0, 1]], [[], []]);
+  const after = render([
+    { ...alice, replayCapturedDieArray: [{ sides: 4, value: 1, originalPlayerIndex: 1 }] },
+    { ...bob, activeDieArray: [bob.activeDieArray[1]] },
+  ], [[0, 1], [1]], [[0], []]);
+  const survivor = (svg) => descendants(svg).find((element) =>
+    element.getAttribute('data-owner') === 'bob' && element.getAttribute('data-sides') === '10');
+  assert.equal(before.getAttribute('viewBox'), after.getAttribute('viewBox'));
+  assert.equal(survivor(before).getAttribute('transform'), survivor(after).getAttribute('transform'));
+  const moreCaptures = render([
+    { ...alice, replayCapturedDieArray: [{ sides: 4, value: 1 }, { sides: 10, value: 7 }] },
+    { ...bob, activeDieArray: [] },
+  ], [[0, 1], []], [[0, 1], []]);
+  const captured = (svg) => descendants(svg).find((element) =>
+    element.getAttribute('class')?.includes('game-spatial-die-captured') && element.getAttribute('data-sides') === '4');
+  assert.equal(captured(after).getAttribute('transform'), captured(moreCaptures).getAttribute('transform'));
+});

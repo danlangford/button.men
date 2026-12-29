@@ -116,6 +116,7 @@ function renderDie(document, die, owner, state, center, color) {
     'data-shape': geometry.shape,
     'data-sides': geometry.sides ?? 'unknown',
     'data-replay-role': die.replayRole || 'none',
+    'data-active-slot': center.slot,
     style: `color: ${textColor(fill)}`,
   });
   group.append(svgElement(document, 'title', {}, dieAccessibleLabel(die, owner, state)));
@@ -209,8 +210,12 @@ function renderPlayerRegion(document, svg, players, playerIndex, position, layou
 
   const activeDice = list(player.activeDieArray);
   const activeGroup = svgElement(document, 'g', { class: 'game-spatial-active-dice' });
-  const rendered = slotCenters(activeDice.length, BOARD_MARGIN, layout.activeWidth, activeY).map((center, index) => {
-    const item = renderDie(document, activeDice[index], name, 'active', center, player.playerColor);
+  const slotCount = Math.max(activeDice.length, layout.activeSlotCounts?.[playerIndex] || 0);
+  const centers = slotCenters(slotCount, BOARD_MARGIN, layout.activeWidth, activeY);
+  const rendered = activeDice.map((die, index) => {
+    const slot = layout.activeSlots?.[playerIndex]?.[index] ?? index;
+    const center = { ...centers[slot], slot };
+    const item = renderDie(document, die, name, 'active', center, player.playerColor);
     activeGroup.append(item.element);
     return item;
   });
@@ -233,12 +238,13 @@ function renderPlayerRegion(document, svg, players, playerIndex, position, layou
         class: 'game-spatial-captured-label', x: pileX + (pileWidth / 2), y: regionY + 40, 'text-anchor': 'middle',
       }, 'Captured'),
     );
-    const columns = capturedColumns(capturedDice.length);
+    const columns = layout.capturedColumns;
     const gridLeft = pileX + ((pileWidth - (columns * CAPTURED_CELL)) / 2);
     capturedDice.forEach((capturedDie, index) => {
+      const slot = layout.capturedSlots?.[playerIndex]?.[index] ?? index;
       const center = {
-        x: gridLeft + (CAPTURED_CELL * ((index % columns) + 0.5)),
-        y: regionY + 92 + (CAPTURED_CELL * Math.floor(index / columns)),
+        x: gridLeft + (CAPTURED_CELL * ((slot % columns) + 0.5)),
+        y: regionY + 92 + (CAPTURED_CELL * Math.floor(slot / columns)),
       };
       const item = renderDie(
         document,
@@ -288,12 +294,19 @@ function appendAttackConnectors(document, svg, renderedDice, attackType, layout)
 export function renderDiceBoard(document, players, options = {}) {
   const bottomPlayerIndex = options.bottomPlayerIndex ?? 0;
   const topPlayerIndex = 1 - bottomPlayerIndex;
-  const maxActive = Math.max(4, ...players.map((player) => list(player.activeDieArray).length));
-  const maxCaptured = Math.max(0, ...players.map((player) => list(player.replayCapturedDieArray).length));
+  const maxActive = Math.max(3, ...(options.activeSlotCounts || []),
+    ...players.map((player) => list(player.activeDieArray).length));
+  const maxCaptured = Math.max(0, options.maxCaptured || 0,
+    ...players.map((player) => list(player.replayCapturedDieArray).length));
   // The captured column is always reserved so dice don't shift as replay steps add captures.
   const activeWidth = (maxActive + 1) * SLOT_WIDTH;
   const capturedWidth = (capturedColumns(maxCaptured) * CAPTURED_CELL) + 30;
-  const layout = { activeWidth, capturedWidth, width: activeWidth + capturedWidth + (BOARD_MARGIN * 2) };
+  const layout = {
+    activeWidth, capturedWidth, width: activeWidth + capturedWidth + (BOARD_MARGIN * 2),
+    activeSlotCounts: options.activeSlotCounts, activeSlots: options.activeSlots,
+    capturedSlots: options.capturedSlots,
+    capturedColumns: capturedColumns(maxCaptured),
+  };
   const width = layout.width;
   const svg = svgElement(document, 'svg', {
     class: 'game-spatial-board',
