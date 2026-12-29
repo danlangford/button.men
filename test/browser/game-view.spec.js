@@ -235,7 +235,7 @@ test('phone replay keeps tabletop and controls together, with stationary survivi
   // document coordinates rather than viewport coordinates across frames.
   const documentBox = () => board.evaluate((element) => {
     const rect = element.getBoundingClientRect();
-    return { x: rect.x + window.scrollX, y: rect.y + window.scrollY, width: rect.width, height: rect.height };
+    return { x: rect.x + globalThis.scrollX, y: rect.y + globalThis.scrollY, width: rect.width, height: rect.height };
   });
   const boardDocumentBefore = await documentBox();
   const ownDice = await page.locator('.game-spatial-region-bottom .game-spatial-active-dice').boundingBox();
