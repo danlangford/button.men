@@ -1,20 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-function overlaps(first, second) {
-  return !(
-    first.right <= second.left + 1 ||
-    first.left >= second.right - 1 ||
-    first.bottom <= second.top + 1 ||
-    first.top >= second.bottom - 1
-  );
-}
-
-test('mobile orientations keep both HUDs visible outside the dice area', async ({ page }) => {
-  await page.setViewportSize({ width: 844, height: 390 });
-  await page.route('**/js/dice-scene.js', (route) => route.fulfill({
-    contentType: 'text/javascript',
-    body: 'export function renderDiceScene(container) { container.dataset.sceneReady = "true"; return { dispose() {}, setBottomPlayerIndex() {} }; }',
-  }));
+test("the 2D board shows button skills on the owning player's card", async ({ page }) => {
   await page.goto('/');
   await page.evaluate(async () => {
     globalThis.window.document.querySelector('#game-view').hidden = false;
@@ -37,51 +23,10 @@ test('mobile orientations keep both HUDs visible outside the dice area', async (
       ],
     });
   });
-  await page.waitForFunction(() => globalThis.window.document.querySelector('.game-3d-board')?.dataset.sceneReady === 'true');
 
-  for (const viewport of [{ width: 844, height: 390 }, { width: 390, height: 844 }]) {
-    await page.setViewportSize(viewport);
-    const layout = await page.locator('.game-play-area').evaluate((area) => {
-      const box = (element) => ({
-        left: element.offsetLeft,
-        top: element.offsetTop,
-        width: element.clientWidth,
-        height: element.clientHeight,
-        right: element.offsetLeft + element.clientWidth,
-        bottom: element.offsetTop + element.clientHeight,
-      });
-      const topHud = area.querySelector('.game-3d-hud-top');
-      const board = area.querySelector('.game-3d-board');
-      const bottomHud = area.querySelector('.game-3d-hud-bottom');
-      return {
-        areaWidth: area.clientWidth,
-        areaHeight: area.clientHeight,
-        topHud: box(topHud),
-        board: box(board),
-        bottomHud: box(bottomHud),
-      };
-    });
-    for (const hud of [layout.topHud, layout.bottomHud]) {
-      expect(hud.height).toBeGreaterThan(0);
-      expect(hud.top).toBeGreaterThanOrEqual(0);
-      expect(hud.left).toBeGreaterThanOrEqual(0);
-      expect(hud.right).toBeLessThanOrEqual(layout.areaWidth + 1);
-      expect(hud.bottom).toBeLessThanOrEqual(layout.areaHeight + 1);
-      expect(overlaps(hud, layout.board)).toBeFalsy();
-    }
-    expect(layout.board.height).toBeGreaterThan(0);
-    expect(layout.board.width).toBeGreaterThan(0);
-  }
-
-  const hudCards = page.locator('.game-hud-player');
-  await expect(hudCards).toHaveCount(2);
-  await expect(page.locator('details')).toHaveCount(0);
-  await expect(page.locator('.game-hud-pill').first()).toBeVisible();
-  const overflow = await hudCards.evaluateAll((cards) => cards.map((card) => ({
-    scrollHeight: card.scrollHeight,
-    clientHeight: card.clientHeight,
-  })));
-  expect(overflow.every(({ scrollHeight, clientHeight }) => scrollHeight <= clientHeight + 1)).toBeTruthy();
+  await expect(page.locator('.game-spatial-board')).toBeVisible();
+  await expect(page.locator('.game-player-1')).toContainText('Skills: Konstant');
+  await expect(page.locator('.game-player-0')).not.toContainText('Skills:');
 });
 
 test('replay links select a step and invalid steps fall back to the current game', async ({ page }) => {
@@ -113,10 +58,6 @@ test('replay links select a step and invalid steps fall back to the current game
       message: 'alice set swing values: V=6',
     }],
   };
-  await page.route('**/js/dice-scene.js', (route) => route.fulfill({
-    contentType: 'text/javascript',
-    body: 'export function renderDiceScene(container, players, bottom, options) { container.dataset.attackType = options.attackType || ""; container.dataset.zoom = String(options.zoom); container.dataset.neutralOpponentColor = options.neutralOpponentColor; return { dispose() {}, setBottomPlayerIndex() {}, setZoom(value) { container.dataset.zoom = String(value); } }; }',
-  }));
   await page.route('**/api/responder', async (route) => {
     const request = JSON.parse(route.request().postData());
     const response = request.type === 'loadPlayerName'
@@ -133,13 +74,6 @@ test('replay links select a step and invalid steps fall back to the current game
   await expect(page.getByText('History · alice used Skill attack against bob')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Take action on buttonweavers.com' })).toBeHidden();
   await expect(page.getByRole('link', { name: 'Link to this step' })).toHaveAttribute('href', /#game\?gameId=22&replay=.+-attack/);
-  await expect(page.locator('.game-3d-hud .game-hud-pill').filter({ hasText: 'Attacker' })).toBeVisible();
-  await expect(page.getByText('Attack direction: attackers → targets.')).toHaveCount(0);
-  const scene = page.locator('.game-3d-board');
-  await expect(scene).toHaveAttribute('data-attack-type', 'Skill');
-  await expect(scene).toHaveAttribute('data-neutral-opponent-color', '#dddddd');
-  await page.getByRole('button', { name: 'Zoom in' }).click();
-  await expect(scene).toHaveAttribute('data-zoom', '1.25');
   await expect(page.locator('.game-event-current-step')).toContainText('alice performed Skill attack');
   await expect(page.getByText('bob passed')).toBeVisible();
   await expect(page.getByText('alice set swing values: V=6')).toBeVisible();
@@ -150,7 +84,6 @@ test('replay links select a step and invalid steps fall back to the current game
   await expect(page.getByText('History · alice used Skill attack against bob')).toBeVisible();
   await page.getByRole('button', { name: 'Chat', exact: true }).click();
   await expect(page.locator('.game-event-current-step')).toContainText('alice performed Skill attack');
-  await page.getByRole('button', { name: 'Show 2D game view' }).click();
   await expect(page.locator('.game-die-replay-attacker')).toBeVisible();
   await expect(page.locator('.game-die-replay-target')).toBeVisible();
   await expect(page.locator('.game-spatial-attack-label')).toHaveText('Skill attack');
@@ -171,8 +104,6 @@ test('replay links select a step and invalid steps fall back to the current game
   expect(opponentInfo.y + opponentInfo.height).toBeLessThanOrEqual(spatialBoard.y + 1);
   expect(spatialRegions[0]).toBeLessThan(spatialRegions[1]);
   expect(playerInfo.y).toBeGreaterThanOrEqual(spatialBoard.y + spatialBoard.height - 1);
-  await page.getByRole('button', { name: 'Show 3D game view' }).click();
-  await expect(scene).toHaveAttribute('data-zoom', '1.25');
   await expect(page).toHaveURL(/#game\?gameId=22&replay=.+-result$/);
   await page.getByRole('button', { name: 'Next step' }).click();
   await page.getByRole('button', { name: 'Next step' }).click();
@@ -190,10 +121,6 @@ test('replay links select a step and invalid steps fall back to the current game
 
 test('spatial 2D view connects multi-die attacks and stays inside a phone viewport', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.route('**/js/dice-scene.js', (route) => route.fulfill({
-    contentType: 'text/javascript',
-    body: 'export function renderDiceScene() { return { dispose() {}, setBottomPlayerIndex() {}, setZoom() {} }; }',
-  }));
   await page.goto('/');
   await page.evaluate(async () => {
     globalThis.window.document.querySelector('#game-view').hidden = false;
@@ -225,7 +152,6 @@ test('spatial 2D view connects multi-die attacks and stays inside a phone viewpo
     }, { timestamp: '1' });
   });
 
-  await page.getByRole('button', { name: 'Show 2D game view' }).click();
   await expect(page.locator('.game-die-replay-attacker')).toHaveCount(2);
   await expect(page.locator('.game-die-replay-target')).toHaveCount(1);
   await expect(page.locator('.game-spatial-attack-connector')).toHaveCount(2);
@@ -255,5 +181,86 @@ test('spatial 2D view connects multi-die attacks and stays inside a phone viewpo
   await expect(page.locator('.game-spatial-region-top')).toHaveAttribute('data-player-name', 'bob');
   await page.getByRole('button', { name: 'Flip orientation' }).click();
   await expect(page.locator('.game-spatial-region-top')).toHaveAttribute('data-player-name', 'alice');
-  await expect(page.getByRole('button', { name: 'Show 3D game view' })).toBeVisible();
+});
+
+
+test('phone replay keeps tabletop and controls together, with stationary surviving dice', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const game = {
+    gameId: 49,
+    gameState: 'ACTIVE',
+    roundNumber: 1,
+    currentPlayerIdx: 0,
+    activePlayerIdx: 0,
+    playerDataArray: [
+      {
+        playerName: 'alice', button: { name: 'Avis' },
+        activeDieArray: [{ recipe: 6, value: 4 }, { recipe: 6, value: 2 }],
+        capturedDieArray: [{ recipe: 4, value: 3 }],
+      },
+      {
+        playerName: 'bob', button: { name: 'Bauer' },
+        activeDieArray: [{ recipe: 8, value: 2 }, { recipe: 10, value: 7 }],
+      },
+    ],
+    gameActionLog: [
+      { timestamp: 1, player: '', message: 'alice won initiative for round 1. Initial die values: alice rolled [(6):4,(6):5], bob rolled [(4):3,(8):2,(10):7].' },
+      { timestamp: 2, player: 'alice', message: 'alice performed Power attack using [(6):5] against [(4):3]; Defender (4) was captured; Attacker (6) rerolled 5 => 2' },
+    ],
+  };
+  await page.route('**/api/responder', async (route) => {
+    const request = JSON.parse(route.request().postData());
+    const response = request.type === 'loadPlayerName'
+      ? { status: 'ok', data: { userName: 'alice' } }
+      : request.type === 'loadGameData'
+        ? { status: 'ok', data: game }
+        : request.type === 'loadPlayerInfo'
+          ? { status: 'ok', data: { user_prefs: { neutral_color_a: '#cccccc', neutral_color_b: '#dddddd' } } }
+          : { status: 'failed', message: 'Unexpected API request.' };
+    await route.fulfill({ json: response });
+  });
+  await page.goto('/#game?gameId=49&timestamp=2');
+  const board = page.locator('.game-spatial-board');
+  await expect(board).toBeVisible();
+  const actor = page.locator('.game-die-replay-attacker');
+  await expect(actor).toHaveCount(1);
+  await expect(actor).toHaveAttribute('aria-label', /rolled 5/);
+  const survivor = page.locator('.game-spatial-die-active[data-owner="bob"][data-sides="10"]');
+  const unchanged = page.locator('.game-spatial-die-active[data-owner="alice"]').filter({ has: page.locator('title', { hasText: 'rolled 4' }) });
+  await expect(unchanged).toHaveAttribute('data-replay-role', 'none');
+  const savedLink = await page.getByRole('link', { name: 'Link to this step' }).getAttribute('href');
+  const before = await survivor.getAttribute('transform');
+  const boardBefore = await board.boundingBox();
+  // Clicking controls below the board can scroll a short viewport. Compare
+  // document coordinates rather than viewport coordinates across frames.
+  const documentBox = () => board.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return { x: rect.x + globalThis.scrollX, y: rect.y + globalThis.scrollY, width: rect.width, height: rect.height };
+  });
+  const boardDocumentBefore = await documentBox();
+  const ownDice = await page.locator('.game-spatial-region-bottom .game-spatial-active-dice').boundingBox();
+  expect(ownDice.y + ownDice.height).toBeLessThan(812);
+  const controls = await page.locator('.game-replay-controls').boundingBox();
+  expect(controls.y).toBeGreaterThan(boardBefore.y + boardBefore.height - 1);
+  await page.getByRole('button', { name: 'Next step' }).click();
+  await expect(page.locator('.game-die-replay-changed[data-owner="alice"].game-spatial-die-active')).toHaveAttribute('aria-label', /rolled 2/);
+  await expect(survivor).toHaveAttribute('transform', before);
+  expect(await documentBox()).toEqual(boardDocumentBefore);
+  await page.getByRole('button', { name: 'Next step' }).click();
+  await expect(page.locator('.game-spatial-die-captured')).toHaveCount(1);
+  await expect(page.getByRole('link', { name: 'Take action on buttonweavers.com' })).toBeVisible();
+
+  // The shared link can still name the original decision after a later turn.
+  game.gameActionLog.unshift({
+    timestamp: 3,
+    player: 'alice',
+    message: 'alice performed Power attack using [(6):4] against [(8):2]; Defender (8) was captured; Attacker (6) rerolled 4 => 3',
+  });
+  game.playerDataArray[0].activeDieArray = [{ recipe: 6, value: 2 }, { recipe: 6, value: 3 }];
+  game.playerDataArray[0].capturedDieArray.unshift({ recipe: 8, value: 2 });
+  game.playerDataArray[1].activeDieArray = [{ recipe: 10, value: 7 }];
+  await page.goto('/' + savedLink);
+  await expect(page.locator('.game-die-replay-attacker')).toHaveAttribute('aria-label', /rolled 5/);
+  await expect(survivor).toHaveAttribute('transform', before);
+  await expect(page.locator('.game-spatial-die-captured')).toHaveCount(0);
 });

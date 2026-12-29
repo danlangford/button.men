@@ -331,3 +331,101 @@ test('replay links have distinct stable ids when multiple entries share a timest
   assert.equal(new Set(steps.map((step) => step.replayId)).size, 2);
   assert.ok(steps.every((step) => step.replayId.endsWith('-event')));
 });
+
+
+test('replay distinguishes same-recipe dice by the rolled value in both directions', () => {
+  const log = [
+    { timestamp: 1, player: '', message: 'alice won initiative for round 1. Initial die values: alice rolled [(6):4,(6):5], bob rolled [(4):3,(10):7].' },
+    { timestamp: 2, player: 'alice', message: 'alice performed Power attack using [(6):5] against [(4):3]; Defender (4) was captured; Attacker (6) rerolled 5 => 2' },
+  ];
+  const api = [
+    { playerName: 'alice', activeDieArray: [{ recipe: 6, value: 4 }, { recipe: 6, value: 2 }], capturedDieArray: [{ recipe: 4, value: 3 }] },
+    { playerName: 'bob', activeDieArray: [{ recipe: 10, value: 7 }] },
+  ];
+  const original = structuredClone(api);
+  const steps = buildReplaySteps(log, api, 1);
+  const attack = steps.find((step) => step.type === 'attack');
+  const result = steps.find((step) => step.type === 'result');
+  assert.deepEqual(attack.players[0].activeDieArray.map((die) => [die.value, die.replayRole]), [[4, undefined], [5, 'attacker']]);
+  assert.deepEqual(result.players[0].activeDieArray.map((die) => [die.value, die.replayRole]), [[4, undefined], [2, 'changed']]);
+  assert.equal(attack.players[1].activeDieArray.find((die) => die.recipe === 4).replayRole, 'target');
+  assert.equal(result.players[0].capturedDieArray[0].replayRole, 'changed');
+  assert.deepEqual(api, original);
+  assert.equal(steps.at(-1).players, api);
+  assert.equal(attack.approximateStep, false);
+
+  // Once the same round is completed we rebuild it from its initial rolls.
+  const completed = buildReplaySteps([
+    ...log,
+    { timestamp: 3, player: 'alice', message: 'End of round: alice won round 1 (8 vs. 0)' },
+  ], api, 2).find((step) => step.type === 'result');
+  assert.deepEqual(completed.players[0].activeDieArray.map((die) => [die.value, die.replayRole]), [[4, undefined], [2, 'changed']]);
+});
+
+test('capture and reroll matching is one-to-one even for multiple identical recipes', () => {
+  const log = [{
+    timestamp: 1,
+    player: 'alice',
+    message: 'alice performed Speed attack using [z(10):6] against [(4):2,(4):4]; Defender (4) was captured; Defender (4) was captured; Attacker z(10) rerolled 6 => 8',
+  }];
+  const players = [
+    { playerName: 'alice', activeDieArray: [{ recipe: 'z(10)', value: 8 }], capturedDieArray: [{ recipe: 4, value: 2 }, { recipe: 4, value: 4 }] },
+    { playerName: 'bob', activeDieArray: [{ recipe: 4, value: 3 }] },
+  ];
+  const [attack, result] = buildReplaySteps(log, players, 1);
+  assert.deepEqual(attack.players[1].activeDieArray.map((die) => [die.value, die.replayRole]), [
+    [3, undefined], [2, 'target'], [4, 'target'],
+  ]);
+  assert.deepEqual(result.players[1].activeDieArray.map((die) => die.value), [3]);
+  assert.deepEqual(result.players[0].capturedDieArray.map((die) => [die.value, die.replayRole]), [[2, 'changed'], [4, 'changed']]);
+});
+
+test('replay reconciles qualified swing/option recipes with exact current API sides', () => {
+  const log = [{
+    timestamp: 1,
+    player: 'alice',
+    message: 'alice performed Power attack using [(X=8):5] against [(4):3]; Defender (4) was captured; Attacker (X=8) rerolled 5 => 2',
+  }];
+  const players = [
+    { playerName: 'alice', activeDieArray: [{ recipe: '(X)', sides: 6, value: 2 }, { recipe: '(X)', sides: 8, value: 2 }], capturedDieArray: [{ recipe: '(4)', sides: 4, value: 3 }] },
+    { playerName: 'bob', activeDieArray: [] },
+  ];
+  const [attack, result] = buildReplaySteps(log, players, 1);
+  assert.deepEqual(attack.players[0].activeDieArray.map((die) => [die.sides, die.value, die.replayRole]), [[6, 2, undefined], [8, 5, 'attacker']]);
+  assert.equal(result.approximateStep, false);
+  assert.equal(parseDieNotation('t(T=2,T=2):3').sides, 4);
+});
+
+test('a replay decision link and original die slots survive later captures and API reordering', () => {
+  const log = [
+    { timestamp: 1, player: '', message: 'alice won initiative for round 1. Initial die values: alice rolled [(6):4,(6):5], bob rolled [(4):3,(8):2,(10):7].' },
+    { timestamp: 2, player: 'alice', message: 'alice performed Power attack using [(6):5] against [(4):3]; Defender (4) was captured; Attacker (6) rerolled 5 => 2' },
+  ];
+  const api = [
+    { playerName: 'alice', activeDieArray: [{ recipe: 6, value: 4 }, { recipe: 6, value: 2 }], capturedDieArray: [{ recipe: 4, value: 3 }] },
+    { playerName: 'bob', activeDieArray: [{ recipe: 8, value: 2 }, { recipe: 10, value: 7 }] },
+  ];
+  const initialSteps = buildReplaySteps(log, api, 1);
+  const linked = initialSteps.find((step) => step.type === 'attack');
+  const frame = (step) => step.players.map((player, index) =>
+    player.activeDieArray.map((die, dieIndex) => [step.activeSlots[index][dieIndex], die.value, die.replayRole])
+      .sort((a, b) => a[0] - b[0]));
+  const moreLogs = [
+    { timestamp: 3, player: 'alice', message: 'alice performed Power attack using [(6):4] against [(8):2]; Defender (8) was captured; Attacker (6) rerolled 4 => 3' },
+    ...log.slice().reverse(),
+  ];
+  const nextApi = [
+    { playerName: 'alice', activeDieArray: [{ recipe: 6, value: 2 }, { recipe: 6, value: 3 }], capturedDieArray: [{ recipe: 8, value: 2 }, { recipe: 4, value: 3 }] },
+    { playerName: 'bob', activeDieArray: [{ recipe: 10, value: 7 }] },
+  ];
+  const moreSteps = buildReplaySteps(moreLogs, nextApi, 1);
+  const laterLinked = moreSteps.find((step) => step.replayId === linked.replayId);
+  assert.ok(laterLinked);
+  assert.deepEqual(frame(laterLinked), frame(linked));
+  const results = moreSteps.filter((step) => step.type === 'result');
+  assert.deepEqual(results.map((step) => step.activeSlotCounts), [[2, 3], [2, 3]]);
+  assert.deepEqual(results.map((step) => step.players[1].activeDieArray.map((die, index) =>
+    [die.recipe, step.activeSlots[1][index]]).find(([recipe]) => recipe === 10)), [[10, 2], [10, 2]]);
+  assert.deepEqual(results.map((step) => step.players[0].capturedDieArray.map((die, index) =>
+    [die.recipe, step.capturedSlots[0][index]]).find(([recipe]) => recipe === 4)), [[4, 0], [4, 0]]);
+});

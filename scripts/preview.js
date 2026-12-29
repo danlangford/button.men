@@ -256,53 +256,150 @@ export async function cleanupPreview(prNumber) {
 
 export async function cleanupExpiredPreview(prNumber, now = Date.now()) {
   const latest = await latestDeployment(prNumber);
-  if (!previewExpired(latest?.deployment, latest?.status, now)) return false;
+  if (!latest || latest.status?.state === 'inactive') return false;
+  const pullRequest = await getPullRequest(prNumber);
+  const closed = pullRequest.state !== 'open' || !sameRepositoryMainPull(pullRequest);
+  if (!closed && !previewExpired(latest.deployment, latest.status, now)) return false;
   await removePreview(prNumber);
-  await setDeploymentStatus(latest.deployment.id, 'inactive', 'Preview expired after 14 days without commits');
+  await setDeploymentStatus(latest.deployment.id, 'inactive',
+    closed ? 'Pull request no longer eligible for preview' : 'Preview expired after 14 days without deployment');
   return true;
 }
 
-async function listOpenPullRequests() {
-  const pullRequests = [];
-  let pathname = repositoryPath('/pulls?state=open&per_page=100');
+async function listGithubItems(pathname) {
+  const items = [];
   while (pathname) {
     const { result, headers } = await githubRequest(pathname);
-    pullRequests.push(...result);
+    items.push(...result);
     const next = headers.get('link')?.split(',').find((part) => part.includes('rel="next"'));
     pathname = next?.match(/<([^>]+)>/)?.[1] || '';
   }
-  return pullRequests;
+  return items;
+}
+
+function sameRepositoryMainPull(pullRequest) {
+  const repository = requiredEnv('GITHUB_REPOSITORY');
+  return pullRequest.base?.ref === 'main' &&
+    pullRequest.base?.repo?.full_name === repository &&
+    pullRequest.head?.repo?.full_name === repository;
+}
+
+async function getPullRequest(prNumber) {
+  const { result } = await githubRequest(repositoryPath(`/pulls/${parsePullNumber(prNumber)}`));
+  return result;
 }
 
 export async function findExpiredPreviewNumbers(now = Date.now()) {
+  // Include closed PRs: a close/merge signal can be absent or delayed.
+  const deployments = await listGithubItems(repositoryPath('/deployments?per_page=100'));
+  const numbers = new Set(deployments
+    .map((deployment) => /^preview-pr-([1-9]\d*)$/.exec(deployment.environment)?.[1])
+    .filter(Boolean).map(parsePullNumber));
   const expired = [];
-  for (const pullRequest of await listOpenPullRequests()) {
-    const latest = await latestDeployment(pullRequest.number);
-    if (previewExpired(latest?.deployment, latest?.status, now)) expired.push(pullRequest.number);
+  for (const prNumber of numbers) {
+    const latest = await latestDeployment(prNumber);
+    if (!latest || latest.status?.state === 'inactive') continue;
+    const pullRequest = await getPullRequest(prNumber);
+    if (pullRequest.state !== 'open' || !sameRepositoryMainPull(pullRequest) ||
+        previewExpired(latest.deployment, latest.status, now)) {
+      expired.push(prNumber);
+    }
   }
   return expired;
 }
 
-async function handlePullRequest(event) {
-  const pullRequest = event.pull_request;
-  const prNumber = parsePullNumber(pullRequest.number);
-  if (event.action === 'closed') {
-    await cleanupPreview(prNumber);
-    return;
+// The trusted workflow uses GitHub's metadata, never artifacts or PR scripts.
+// For a missing PR association (possible on close), look up the same-repo
+// head branch and exact commit; ambiguous matches are left for the sweep.
+export async function resolveAutomaticPreview(event) {
+  const repository = requiredEnv('GITHUB_REPOSITORY');
+  const run = event.workflow_run;
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_run' ||
+      process.env.GITHUB_REF !== 'refs/heads/main' ||
+      run?.event !== 'pull_request' || run.conclusion !== 'success' ||
+      run.head_repository?.full_name !== repository ||
+      !run.head_branch || !/^[a-f\d]{40,64}$/i.test(run.head_sha)) return undefined;
+
+  const associations = run.pull_requests || [];
+  let candidates;
+  if (associations.length) {
+    // Only use associations to this repository/main, and confirm via REST.
+    const sameRepo = associations.filter((pr) => pr.base?.ref === 'main' &&
+      (!pr.base.repo?.full_name || pr.base.repo.full_name === repository) &&
+      (!pr.head?.sha || pr.head.sha === run.head_sha));
+    candidates = await Promise.all(sameRepo.map(async (pr) => ({
+      pull: await getPullRequest(pr.number),
+      sha: run.head_sha,
+    })));
+  } else {
+    const owner = repository.split('/')[0];
+    const query = new URLSearchParams({ state: 'all', head: `${owner}:${run.head_branch}`, base: 'main', per_page: '100' });
+    const pulls = await listGithubItems(repositoryPath(`/pulls?${query}`));
+    candidates = pulls.map((pull) => ({ pull, sha: run.head_sha }));
   }
-  await deployPreview({
-    prNumber,
-    sha: pullRequest.head.sha,
-    sourceDir: path.join(process.cwd(), 'pr-source'),
-    apiTargets: process.env.PREVIEW_API_TARGETS || '',
-  });
+  const matches = candidates.filter(({ pull, sha }) =>
+    sameRepositoryMainPull(pull) && pull.head.ref === run.head_branch &&
+    pull.head.sha === sha && /^[a-f\d]{40,64}$/i.test(sha));
+  if (matches.length !== 1) return undefined;
+  const { pull, sha } = matches[0];
+  if (!['open', 'closed'].includes(pull.state)) return undefined;
+  return { prNumber: parsePullNumber(pull.number), sha, operation: pull.state === 'open' ? 'deploy' : 'teardown' };
+}
+
+export async function resolveManualPreview(value, expectedSha) {
+  const prNumber = parsePullNumber(value);
+  const pullRequest = await getPullRequest(prNumber);
+  if (pullRequest?.number !== prNumber || pullRequest.state !== 'open' || !sameRepositoryMainPull(pullRequest)) {
+    throw new Error('Manual preview requires an open same-repository PR targeting main');
+  }
+  const sha = pullRequest.head.sha;
+  if (!/^[a-f\d]{40,64}$/i.test(sha)) throw new Error('Invalid pull request commit');
+  if (expectedSha !== undefined && sha !== expectedSha) {
+    throw new Error('Pull request head changed; request the preview again');
+  }
+  return { prNumber, sha };
 }
 
 export async function run(command, event) {
-  if (command === 'deploy') {
-    await handlePullRequest(event);
-  } else if (command === 'close') {
-    await cleanupPreview(event.pull_request.number);
+  if (command === 'resolve-automatic' || command === 'sync-automatic') {
+    const request = await resolveAutomaticPreview(event);
+    if (!request) return;
+    if (command === 'resolve-automatic') {
+      await appendFile(requiredEnv('GITHUB_OUTPUT'),
+        `pull_number=${request.prNumber}\nsha=${request.sha}\noperation=${request.operation}\n`);
+    } else if (request.prNumber === parsePullNumber(requiredEnv('PREVIEW_PULL_NUMBER')) &&
+        request.sha === requiredEnv('PREVIEW_SHA') && request.operation === requiredEnv('PREVIEW_OPERATION')) {
+      if (request.operation === 'teardown') {
+        await cleanupPreview(request.prNumber);
+      } else {
+        await deployPreview({
+          ...request,
+          sourceDir: path.join(process.cwd(), 'pr-source'),
+          apiTargets: process.env.PREVIEW_API_TARGETS || '',
+        });
+      }
+    }
+  } else if (command === 'resolve' || command === 'manual-deploy') {
+    if (process.env.GITHUB_EVENT_NAME !== 'workflow_dispatch' ||
+        process.env.GITHUB_REF !== 'refs/heads/main' ||
+        event.inputs?.operation !== 'deploy') {
+      throw new Error('Manual preview must be dispatched from main with deploy selected');
+    }
+    const value = requiredEnv('PREVIEW_PULL_NUMBER');
+    if (parsePullNumber(value) !== parsePullNumber(event.inputs.pull_number)) {
+      throw new Error('Pull request input does not match dispatch');
+    }
+    const request = await resolveManualPreview(value,
+      command === 'manual-deploy' ? requiredEnv('PREVIEW_SHA') : undefined);
+    if (command === 'resolve') {
+      await appendFile(requiredEnv('GITHUB_OUTPUT'), `sha=${request.sha}\n`);
+    } else {
+      await deployPreview({
+        ...request,
+        sourceDir: path.join(process.cwd(), 'pr-source'),
+        apiTargets: process.env.PREVIEW_API_TARGETS || '',
+      });
+    }
   } else if (command === 'delete') {
     const prNumber = parsePullNumber(process.env.PREVIEW_PULL_NUMBER);
     await cleanupPreview(prNumber);

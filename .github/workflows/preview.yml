@@ -1,31 +1,65 @@
 name: PR preview
 
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, closed]
+  workflow_run:
+    workflows: [PR preview signal]
+    types: [completed]
   schedule:
     - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       pull_number:
-        description: Pull request number to tear down
+        description: Pull request number
         required: true
         type: number
+      operation:
+        description: Preview operation
+        required: true
+        type: choice
+        default: teardown
+        options: [deploy, teardown]
 
 permissions:
   contents: read
 
 jobs:
-  preview:
-    if: github.event_name == 'pull_request_target'
+  resolve_automatic:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      pull_number: ${{ steps.resolve.outputs.pull_number }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      operation: ${{ steps.resolve.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - id: resolve
+        name: Verify GitHub PR metadata (no PR artifacts or code)
+        run: node scripts/preview.js resolve-automatic
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+  automatic:
+    needs: resolve_automatic
+    if: needs.resolve_automatic.outputs.operation != ''
     runs-on: ubuntu-latest
     environment: preview
     concurrency:
-      group: preview-${{ github.event.pull_request.number }}
+      group: preview-${{ needs.resolve_automatic.outputs.pull_number }}
       cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: read
       deployments: write
     steps:
       - uses: actions/checkout@v7
@@ -35,41 +69,35 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+          package-manager-cache: false
 
       - name: Install trusted locked dependencies
-        if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+        if: needs.resolve_automatic.outputs.operation == 'deploy'
         run: npm ci
 
       - uses: actions/checkout@v7
-        if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+        if: needs.resolve_automatic.outputs.operation == 'deploy'
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
+          repository: ${{ github.repository }}
+          ref: ${{ needs.resolve_automatic.outputs.sha }}
           path: pr-source
           persist-credentials: false
 
       - name: Build preview specifications
-        if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
+        if: needs.resolve_automatic.outputs.operation == 'deploy'
         run: node scripts/build-specs.js pr-source/openspec/specs pr-source/public/specs/specifications.json
 
-      - name: Deploy preview from PR source
-        if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository
-        run: node scripts/preview.js deploy
+      - name: Recheck PR and synchronize preview
+        run: node scripts/preview.js sync-automatic
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PULL_NUMBER: ${{ needs.resolve_automatic.outputs.pull_number }}
+          PREVIEW_SHA: ${{ needs.resolve_automatic.outputs.sha }}
+          PREVIEW_OPERATION: ${{ needs.resolve_automatic.outputs.operation }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           PREVIEW_API_TARGETS: ${{ vars.PREVIEW_API_TARGETS }}
-
-      - name: Remove closed PR preview
-        if: github.event.action == 'closed'
-        run: node scripts/preview.js close
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
 
   find_expired:
     if: github.event_name == 'schedule'
@@ -88,9 +116,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+          package-manager-cache: false
 
       - id: find
-        name: Find previews inactive for 14 days
+        name: Find closed, retargeted, or inactive previews
         run: node scripts/preview.js find-expired
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -110,6 +139,7 @@ jobs:
     permissions:
       contents: read
       deployments: write
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,8 +148,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+          package-manager-cache: false
 
-      - name: Remove expired preview if it is still inactive
+      - name: Remove preview if it is still closed or inactive
         if: matrix.pull_number != 0
         run: node scripts/preview.js expire
         env:
@@ -129,8 +160,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
 
-  manual_teardown:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+  manual_deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'deploy'
     runs-on: ubuntu-latest
     environment: preview
     concurrency:
@@ -138,6 +169,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      pull-requests: read
       deployments: write
     steps:
       - uses: actions/checkout@v7
@@ -147,6 +179,59 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 22
+          package-manager-cache: false
+
+      - id: resolve
+        name: Resolve open same-repository PR
+        run: node scripts/preview.js resolve
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PULL_NUMBER: ${{ inputs.pull_number }}
+
+      - name: Install trusted locked dependencies
+        run: npm ci
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ steps.resolve.outputs.sha }}
+          path: pr-source
+          persist-credentials: false
+
+      - name: Build preview specifications
+        run: node scripts/build-specs.js pr-source/openspec/specs pr-source/public/specs/specifications.json
+
+      - name: Deploy manually requested preview
+        run: node scripts/preview.js manual-deploy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PREVIEW_PULL_NUMBER: ${{ inputs.pull_number }}
+          PREVIEW_SHA: ${{ steps.resolve.outputs.sha }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          PREVIEW_API_TARGETS: ${{ vars.PREVIEW_API_TARGETS }}
+
+  manual_teardown:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.operation == 'teardown'
+    runs-on: ubuntu-latest
+    environment: preview
+    concurrency:
+      group: preview-${{ inputs.pull_number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      deployments: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          package-manager-cache: false
 
       - name: Remove preview
         run: node scripts/preview.js delete

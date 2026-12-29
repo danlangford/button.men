@@ -32,6 +32,25 @@ Needs Node 22+. Run `npm ci` to install the locked dependencies.
 - `npm run dev` serves the site at http://localhost:8787, relaying to the real buttonweavers.
 - Pushes to `main` deploy to Cloudflare (`.github/workflows/deploy.yml`).
 
+
+### Pull request previews
+
+Open, reopened, and updated same-repository PRs targeting `main` automatically
+deploy to `https://pr<number>.button.men`. The secretless **PR preview signal**
+workflow wakes the trusted **PR preview** workflow on `main` via `workflow_run`.
+The latter verifies the PR's repository, base, state and exact head commit with
+GitHub before using trusted scripts and dependencies to build and deploy; it
+never consumes artifacts or caches from the signal workflow. Fork PRs are not
+deployed.
+
+To revive a preview without a commit, use **Actions → PR preview → Run
+workflow**, choose `main`, enter the PR number and select `deploy`. Select
+`teardown` to remove it. A successful redeploy refreshes the 14-day expiration.
+Closing or merging removes the preview; an hourly sweep also catches missed
+close signals and expired previews. Preview changes never deploy production.
+
+Both workflows must be present on `main` before this automation is active.
+
 ## The Button Men AI at /bot
 
 [`/bot`](https://button.men/bot) serves [BMAIR](https://github.com/danlangford/bmai), the Button Men AI, which runs entirely in the visitor's browser. `public/bot/` is an unmodified copy of a published BMAIR web release, and `bot.lock.json` names the release and the checksum of every file. `npm test` checks the files against the lock. CI goes further: `node scripts/update-bot.js --verify` downloads the release the lock names and requires `public/bot/` to be exactly its contents. The Worker adds a policy to `/bot` responses that keeps the page away from the player's session.
