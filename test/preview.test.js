@@ -11,6 +11,7 @@ import {
   previewDetails,
   previewExpired,
   resolveManualPreview,
+  resolveAutomaticPreview,
   run,
   wranglerConfig,
 } from '../scripts/preview.js';
@@ -101,16 +102,23 @@ test('a later commit creates a fresh deployment at the same preview address', ()
   assert.equal(wranglerConfig({ prNumber: 21, sourceDir: '/tmp/pr-source' }).routes[0].pattern, details.route);
 });
 
-test('scheduled cleanup selects stale active previews but not fresh or already inactive ones', async () => {
+test('scheduled cleanup selects closed and stale active previews, not fresh or inactive ones', async () => {
   globalThis.fetch = async (url) => {
     const parsed = new URL(url);
-    if (parsed.pathname.endsWith('/pulls')) {
-      return githubResponse([{ number: 21 }, { number: 22 }, { number: 23 }]);
+    if (parsed.pathname.endsWith('/deployments') && !parsed.searchParams.has('environment')) {
+      return githubResponse([
+        ...[21, 22, 23, 24, 21].map((n) => ({ environment: `preview-pr-${n}` })),
+        { environment: 'production' },
+      ]);
     }
     if (parsed.pathname.endsWith('/deployments')) {
       const prNumber = Number(parsed.searchParams.get('environment').slice('preview-pr-'.length));
-      const createdAt = prNumber === 22 ? '2026-09-25T00:00:00Z' : '2026-09-10T00:00:00Z';
+      const createdAt = [22, 24].includes(prNumber) ? '2026-09-25T00:00:00Z' : '2026-09-10T00:00:00Z';
       return githubResponse([{ id: prNumber, created_at: createdAt }]);
+    }
+    if (parsed.pathname.includes('/pulls/')) {
+      const number = Number(parsed.pathname.split('/').at(-1));
+      return githubResponse({ ...eligiblePullRequest(), number, state: number === 24 ? 'closed' : 'open' });
     }
     if (parsed.pathname.endsWith('/statuses')) {
       const prNumber = Number(parsed.pathname.split('/').at(-2));
@@ -118,7 +126,7 @@ test('scheduled cleanup selects stale active previews but not fresh or already i
     }
     throw new Error(`Unexpected request: ${url}`);
   };
-  assert.deepEqual(await findExpiredPreviewNumbers(Date.parse('2026-09-30T00:00:00Z')), [21]);
+  assert.deepEqual(await findExpiredPreviewNumbers(Date.parse('2026-09-30T00:00:00Z')), [21, 24]);
 });
 
 test('scheduled cleanup rechecks deployment freshness before removing a preview', async () => {
@@ -128,6 +136,7 @@ test('scheduled cleanup rechecks deployment freshness before removing a preview'
       return githubResponse([{ id: 123, created_at: '2026-09-29T00:00:00Z' }]);
     }
     if (parsed.pathname.endsWith('/statuses')) return githubResponse([{ state: 'success' }]);
+    if (parsed.pathname.endsWith('/pulls/21')) return githubResponse(eligiblePullRequest());
     throw new Error(`Unexpected cleanup request: ${url}`);
   };
   assert.equal(await cleanupExpiredPreview(21, Date.parse('2026-09-30T00:00:00Z')), false);
@@ -160,33 +169,30 @@ test('cleanup removes only the matching preview route and worker', async () => {
   assert.ok(!calls.some(({ url }) => url.pathname.endsWith('/other-route')));
 });
 
-test('preview workflow uses pull_request_target and does not run PR scripts or Wrangler config', () => {
+test('automatic preview uses a secretless PR signal and trusted main workflow', () => {
+  const signal = read('.github/workflows/preview-signal.yml');
+  assert.match(signal, /pull_request:/);
+  assert.match(signal, /types: \[opened, reopened, synchronize, closed\]/);
+  assert.match(signal, /permissions: \{\}/);
+  assert.doesNotMatch(signal, /uses:.*checkout|upload-artifact|secrets\.|actions\/cache/);
   const workflow = read('.github/workflows/preview.yml');
-  assert.match(workflow, /pull_request_target:/);
-  assert.match(workflow, /types: \[opened, reopened, synchronize, closed\]/);
-  assert.match(workflow, /workflow_dispatch:/);
-  assert.doesNotMatch(workflow, /^\s+pull_request:/m);
-  const deployCondition = 'github.event.action != \'closed\' && github.event.pull_request.head.repo.full_name == github.repository';
-  assert.equal(workflow.split(deployCondition).length - 1, 4);
-  assert.match(workflow, /name: Remove closed PR preview\n\s+if: github\.event\.action == 'closed'\n/);
-  assert.ok(workflow.indexOf('run: npm ci') < workflow.indexOf('path: pr-source'));
-  assert.match(workflow, /path: pr-source/);
-  assert.match(workflow, /ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}/);
-  assert.match(workflow, /run: node scripts\/build-specs\.js pr-source\/openspec\/specs pr-source\/public\/specs\/specifications\.json/);
-  assert.ok(workflow.indexOf('path: pr-source') < workflow.indexOf('name: Build preview specifications'));
-  assert.ok(workflow.indexOf('name: Build preview specifications') < workflow.indexOf('run: node scripts/preview.js deploy'));
-  assert.doesNotMatch(workflow, /npm (?:install|run)|wrangler\.jsonc/);
-  const checkoutSteps = workflow.slice(workflow.indexOf('path: pr-source'), workflow.indexOf('run: node scripts/preview.js deploy'));
-  assert.doesNotMatch(checkoutSteps, /secrets\.CLOUDFLARE_API_TOKEN/);
-  assert.match(workflow, /CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}/);
-  assert.match(read('scripts/preview.js'), /routes: \[\{ pattern: preview\.route, zone_name: PREVIEW_DOMAIN \}\]/);
+  assert.match(workflow, /workflow_run:/);
+  assert.match(workflow, /workflows: \[PR preview signal\]/);
+  assert.doesNotMatch(workflow, /pull_request_target:|download-artifact|actions\/cache|npm (?:install|run)|wrangler\.jsonc/);
+  const automatic = workflow.split('  automatic:')[1].split('  find_expired:')[0];
+  assert.match(automatic, /ref: \$\{\{ needs.resolve_automatic.outputs.sha \}\}/);
+  assert.match(automatic, /package-manager-cache: false/);
+  assert.ok(automatic.indexOf('run: npm ci') < automatic.indexOf('path: pr-source'));
+  assert.ok(automatic.indexOf('path: pr-source') < automatic.indexOf('name: Build preview specifications'));
+  assert.ok(automatic.indexOf('name: Build preview specifications') < automatic.indexOf('run: node scripts/preview.js sync-automatic'));
+  assert.doesNotMatch(automatic.slice(0, automatic.indexOf('run: node scripts/preview.js sync-automatic')), /secrets\./);
 });
 
 function eligiblePullRequest() {
   return {
     number: 21, state: 'open',
     base: { ref: 'main', repo: { full_name: process.env.GITHUB_REPOSITORY } },
-    head: { sha: 'a'.repeat(40), repo: { full_name: process.env.GITHUB_REPOSITORY } },
+    head: { ref: 'feature', sha: 'a'.repeat(40), repo: { full_name: process.env.GITHUB_REPOSITORY } },
   };
 }
 
@@ -272,4 +278,113 @@ test('manual dispatch defaults to teardown and deploy uses trusted main workflow
   assert.ok(manual.indexOf('run: npm ci') < manual.indexOf('path: pr-source'));
   assert.ok(manual.indexOf('run: node scripts/preview.js resolve') < manual.indexOf('path: pr-source'));
   assert.match(workflow, /github.ref == 'refs\/heads\/main' && inputs.operation == 'teardown'/);
+});
+
+function automaticEvent() {
+  process.env.GITHUB_EVENT_NAME = 'workflow_run';
+  process.env.GITHUB_REF = 'refs/heads/main';
+  return { workflow_run: {
+    event: 'pull_request', conclusion: 'success',
+    head_repository: { full_name: process.env.GITHUB_REPOSITORY },
+    head_branch: 'feature', head_sha: 'a'.repeat(40),
+    pull_requests: [{ number: 21, base: { ref: 'main' }, head: { sha: 'a'.repeat(40) } }],
+  } };
+}
+
+test('automatic signal resolves eligible current head and close teardown, rejecting stale and fork signals', async () => {
+  const event = automaticEvent();
+  let pull = eligiblePullRequest();
+  globalThis.fetch = async (url) => {
+    assert.equal(new URL(url).pathname, '/repos/danlangford/button.men/pulls/21');
+    return githubResponse(pull);
+  };
+  assert.deepEqual(await resolveAutomaticPreview(event), { prNumber: 21, sha: pull.head.sha, operation: 'deploy' });
+  pull = { ...pull, state: 'closed' };
+  assert.deepEqual(await resolveAutomaticPreview(event), { prNumber: 21, sha: pull.head.sha, operation: 'teardown' });
+  pull = { ...eligiblePullRequest(), head: { ...pull.head, sha: 'b'.repeat(40) } };
+  assert.equal(await resolveAutomaticPreview(event), undefined);
+  pull = { ...eligiblePullRequest(), base: { ...pull.base, ref: 'other' } };
+  assert.equal(await resolveAutomaticPreview(event), undefined);
+  event.workflow_run.head_repository.full_name = 'outsider/fork';
+  globalThis.fetch = async () => assert.fail('Fork signal must not access API');
+  assert.equal(await resolveAutomaticPreview(event), undefined);
+});
+
+test('automatic fallback uses exact head branch and commit, rejects ambiguous association', async () => {
+  const event = automaticEvent();
+  event.workflow_run.pull_requests = [];
+  let pulls = [eligiblePullRequest()];
+  globalThis.fetch = async (url) => {
+    const parsed = new URL(url);
+    assert.equal(parsed.searchParams.get('head'), 'danlangford:feature');
+    assert.equal(parsed.searchParams.get('base'), 'main');
+    return githubResponse(pulls);
+  };
+  assert.deepEqual(await resolveAutomaticPreview(event), { prNumber: 21, sha: 'a'.repeat(40), operation: 'deploy' });
+  pulls.push({ ...eligiblePullRequest(), number: 22, state: 'closed' });
+  assert.equal(await resolveAutomaticPreview(event), undefined);
+});
+
+test('automatic synchronization skips a queued deploy when the pull request changes or closes', async () => {
+  const event = automaticEvent();
+  Object.assign(process.env, {
+    PREVIEW_PULL_NUMBER: '21', PREVIEW_SHA: 'a'.repeat(40), PREVIEW_OPERATION: 'deploy',
+  });
+  globalThis.fetch = async (url) => {
+    assert.equal(new URL(url).pathname, '/repos/danlangford/button.men/pulls/21');
+    return githubResponse({ ...eligiblePullRequest(), state: 'closed' });
+  };
+  await run('sync-automatic', event);
+});
+
+test('automatic synchronization deploys only the verified head and tears it down upon closure', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'automatic-preview-test-'));
+  const cwd = process.cwd();
+  try {
+    process.chdir(directory);
+    const bin = path.join(directory, 'node_modules', '.bin');
+    await mkdir(bin, { recursive: true });
+    await writeFile(path.join(bin, 'wrangler'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const event = automaticEvent();
+    Object.assign(process.env, {
+      GITHUB_OUTPUT: path.join(directory, 'outputs'), PREVIEW_PULL_NUMBER: '21',
+      PREVIEW_SHA: 'a'.repeat(40), PREVIEW_OPERATION: 'deploy',
+    });
+    let state = 'open';
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const parsed = new URL(url);
+      const method = init.method || 'GET';
+      if (parsed.pathname.endsWith('/pulls/21')) return githubResponse({ ...eligiblePullRequest(), state });
+      calls.push({ path: parsed.pathname, method, body: init.body && JSON.parse(init.body) });
+      if (parsed.pathname.endsWith('/workers/routes')) return response([]);
+      if (parsed.pathname.endsWith('/workers/scripts/button-men-pr-21')) return response({});
+      if (parsed.pathname.endsWith('/deployments')) {
+        return githubResponse(method === 'POST' ? { id: 42 } : [{ id: 42 }]);
+      }
+      if (parsed.pathname.endsWith('/deployments/42/statuses')) {
+        return githubResponse(method === 'POST' ? { id: 43 } : [{ state: 'success' }]);
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    };
+    await run('resolve-automatic', event);
+    assert.equal(await readFile(process.env.GITHUB_OUTPUT, 'utf8'),
+      `pull_number=21\nsha=${'a'.repeat(40)}\noperation=deploy\n`);
+    await run('sync-automatic', event);
+    const deployed = calls.find((call) => call.path.endsWith('/deployments') && call.method === 'POST');
+    assert.equal(deployed.body.ref, 'a'.repeat(40));
+    assert.equal(deployed.body.environment, 'preview-pr-21');
+
+    state = 'closed';
+    const count = calls.length;
+    await run('sync-automatic', event);
+    assert.equal(calls.length, count); // stale deploy cannot change a closed PR
+    process.env.PREVIEW_OPERATION = 'teardown';
+    await run('sync-automatic', event);
+    assert.ok(calls.some((call) => call.path.endsWith('/workers/scripts/button-men-pr-21') && call.method === 'DELETE'));
+    assert.ok(calls.some((call) => call.body?.state === 'inactive'));
+  } finally {
+    process.chdir(cwd);
+    await rm(directory, { recursive: true, force: true });
+  }
 });
