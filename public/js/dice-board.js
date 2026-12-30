@@ -5,35 +5,46 @@ const list = (value) => Array.isArray(value) ? value : [];
 const value = (object, ...keys) => keys.reduce((result, key) => result ?? object?.[key], undefined);
 
 const geometryBySides = new Map([
-  [2, { shape: 'coin', vertices: 16, scale: 0.78 }],
-  [4, { shape: 'triangle', vertices: 3, scale: 0.82 }],
-  [6, { shape: 'square', vertices: 4, scale: 0.9, rotation: 45 }],
-  [8, { shape: 'diamond', vertices: 4, scale: 0.96 }],
-  [10, { shape: 'pentagon', vertices: 5, scale: 1 }],
-  [12, { shape: 'hexagon', vertices: 6, scale: 1.06 }],
-  [20, { shape: 'decagon', vertices: 10, scale: 1.14 }],
-  [30, { shape: 'dodecagon', vertices: 12, scale: 1.2 }],
+  [2, { shape: 'coin', scale: 0.88 }],
+  [4, { shape: 'triangle', scale: 0.92 }],
+  [6, { shape: 'square', scale: 0.96 }],
+  [8, { shape: 'diamond', scale: 0.98 }],
+  [10, { shape: 'pentagon', scale: 1 }],
+  [12, { shape: 'hexagon', scale: 1.02 }],
+  [20, { shape: 'decagon', scale: 1.05 }],
+  [30, { shape: 'dodecagon', scale: 1.08 }],
 ]);
+
+function numericSideCount(value) {
+  if (value === null || value === undefined || String(value).trim() === '') return null;
+  const number = Number(value);
+  return Number.isInteger(number) && number >= 0 ? number : null;
+}
 
 export function dieSideCount(die) {
   const explicit = value(die, 'sides', 'size');
   if (Array.isArray(explicit)) {
-    const sides = explicit.map(Number).filter((side) => Number.isFinite(side) && side > 0);
+    const sides = explicit.map(numericSideCount).filter((side) => side !== null);
     return sides.length === explicit.length ? sides.reduce((total, side) => total + side, 0) : null;
   }
-  if (Number.isFinite(Number(explicit)) && Number(explicit) > 0) return Number(explicit);
+  const number = numericSideCount(explicit);
+  if (number !== null) return number;
   const recipe = value(die, 'recipe', 'originalRecipe');
-  if (Number.isFinite(Number(recipe)) && Number(recipe) > 0) return Number(recipe);
+  const recipeNumber = numericSideCount(recipe);
+  if (recipeNumber !== null) return recipeNumber;
   const match = String(recipe ?? '').match(/\((\d+)\)(?:[!?])?$/);
   return match ? Number(match[1]) : null;
 }
 
 export function dieGeometry(die) {
   const sides = dieSideCount(die);
-  return {
-    sides,
-    ...(geometryBySides.get(sides) || { shape: 'fallback', vertices: 0, scale: 0.92 }),
+  const supported = sides !== null && sides >= 0 && sides <= 99;
+  const asset = supported ? sides : 0;
+  const geometry = geometryBySides.get(sides) || {
+    shape: supported ? (sides < 2 ? 'sphere' : 'faceted') : 'fallback',
+    scale: supported ? Math.min(1.1, 0.92 + sides / 200) : 0.92,
   };
+  return { sides, asset, ...geometry };
 }
 
 function roleLabel(role) {
@@ -71,13 +82,6 @@ function svgElement(document, name, attributes = {}, content = null) {
   return element;
 }
 
-function polygonPoints(vertices, radius, rotation = 0) {
-  return Array.from({ length: vertices }, (_, index) => {
-    const angle = ((index / vertices) * Math.PI * 2) - (Math.PI / 2) + (rotation * Math.PI / 180);
-    return `${(Math.cos(angle) * radius).toFixed(2)},${(Math.sin(angle) * radius).toFixed(2)}`;
-  }).join(' ');
-}
-
 function validColor(color, fallback) {
   return /^#[\da-f]{6}$/i.test(color || '') ? color : fallback;
 }
@@ -96,10 +100,14 @@ function dieDetails(die) {
   return [...skills, ...statuses].join(' · ');
 }
 
-function renderDie(document, die, owner, state, center, color) {
+const DIE_SPRITE = '/assets/mkdie.svg';
+const NEAR_DIE_RADIUS = 46;
+const FAR_DIE_RADIUS = 40;
+
+function renderDie(document, die, owner, state, center, color, near) {
   const geometry = dieGeometry(die);
   const role = roleLabel(die.replayRole);
-  const radius = 43 * geometry.scale;
+  const radius = (near ? NEAR_DIE_RADIUS : FAR_DIE_RADIUS) * geometry.scale;
   const fill = validColor(color, '#d9d9d9');
   const classes = [
     'game-spatial-die',
@@ -117,22 +125,20 @@ function renderDie(document, die, owner, state, center, color) {
     'data-sides': geometry.sides ?? 'unknown',
     'data-replay-role': die.replayRole || 'none',
     'data-active-slot': center.slot,
-    style: `color: ${textColor(fill)}`,
+    style: `color: ${textColor(fill)}; --die-color: ${fill}; --die-text-outline: ${textColor(fill) === '#ffffff' ? '#111b1a' : '#ffffff'}`,
   });
   group.append(svgElement(document, 'title', {}, dieAccessibleLabel(die, owner, state)));
-  const shapeAttributes = {
-    class: 'game-spatial-die-shape',
-    fill,
-    stroke: '#111b1a',
-    'stroke-width': 4,
-  };
-  const shape = geometry.vertices
-    ? svgElement(document, 'polygon', {
-      ...shapeAttributes,
-      points: polygonPoints(geometry.vertices, radius, geometry.rotation),
-    })
-    : svgElement(document, 'circle', { ...shapeAttributes, r: radius });
-  group.append(shape);
+  const artBounds = { x: -radius, y: -radius, width: radius * 2, height: radius * 2, 'aria-hidden': 'true' };
+  group.append(
+    svgElement(document, 'use', {
+      ...artBounds, class: 'game-spatial-die-art',
+      href: `${DIE_SPRITE}#mkdie-d${geometry.asset}`,
+    }),
+    svgElement(document, 'use', {
+      ...artBounds, class: 'game-spatial-die-shape',
+      href: `${DIE_SPRITE}#mkdie-outline-d${geometry.asset}`,
+    }),
+  );
   if (role) {
     group.append(svgElement(document, 'text', {
       class: 'game-spatial-die-role',
@@ -215,7 +221,7 @@ function renderPlayerRegion(document, svg, players, playerIndex, position, layou
   const rendered = activeDice.map((die, index) => {
     const slot = layout.activeSlots?.[playerIndex]?.[index] ?? index;
     const center = { ...centers[slot], slot };
-    const item = renderDie(document, die, name, 'active', center, player.playerColor);
+    const item = renderDie(document, die, name, 'active', center, player.playerColor, !top);
     activeGroup.append(item.element);
     return item;
   });
@@ -253,6 +259,7 @@ function renderPlayerRegion(document, svg, players, playerIndex, position, layou
         'captured',
         center,
         capturedColor(players, playerIndex, capturedDie, currentViewerIndex, colors),
+        !top,
       );
       item.element.setAttribute('transform', `translate(${item.x} ${item.y}) scale(.58)`);
       capturedGroup.append(item.element);

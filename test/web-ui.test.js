@@ -530,7 +530,7 @@ test('web-ui: Game view - renders players, dice, orientation, and filtered activ
   const aliceActiveDie = allElements(spatialBoard).find((element) =>
     String(element.className || '').includes('game-spatial-die-active') &&
     element.getAttribute('data-owner') === 'alice');
-  assert.equal(aliceActiveDie.getAttribute('style'), 'color: #ffffff');
+  assert.match(aliceActiveDie.getAttribute('style'), /color: #ffffff; --die-color: #112233/);
   assert.match(board.children[0].textContent, /alice/);
   assert.match(board.children[2].textContent, /dan/);
   assert.ok(allElements(root).some((element) => element.textContent === 'alice' && element.href === profileUrl('alice')));
@@ -540,9 +540,7 @@ test('web-ui: Game view - renders players, dice, orientation, and filtered activ
   assert.equal(capturedDice.length, 2);
   assert.match(capturedDice[0].getAttribute('aria-label'), /captured die/);
   assert.match(capturedDice[0].getAttribute('aria-label'), /rolled 3/);
-  const capturedShapes = capturedDice.map((die) => die.children.find((element) =>
-    element.className === 'game-spatial-die-shape'));
-  assert.ok(capturedShapes.every((shape) => shape.getAttribute('fill') === '#aabbcc'));
+  assert.ok(capturedDice.every((die) => die.getAttribute('style').includes('--die-color: #aabbcc')));
   assert.match(spatialBoard.textContent, /Captured by alice/);
   const flip = allElements(root).find((element) => element.textContent === 'Flip orientation');
   assert.ok(flip);

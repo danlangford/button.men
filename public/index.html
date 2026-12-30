@@ -34,9 +34,10 @@
     .game-spatial-captured-background { fill: rgb(0 0 0 / 18%); stroke: rgb(255 255 255 / 35%); stroke-width: 2; stroke-dasharray: 8 6; }
     .game-spatial-die { color: #111b1a; }
     .game-spatial-die:focus { outline: none; }
+    .game-spatial-die-shape { fill: none; stroke: none; }
     .game-spatial-die:focus .game-spatial-die-shape { stroke: #fff; stroke-width: 7; }
-    .game-spatial-die-value { fill: currentcolor; font-size: 30px; font-weight: 800; }
-    .game-spatial-die-recipe { fill: currentcolor; font-size: 17px; font-weight: 700; }
+    .game-spatial-die-value { fill: currentcolor; font-size: 30px; font-weight: 800; paint-order: stroke; stroke: var(--die-text-outline); stroke-width: 3; stroke-linejoin: round; }
+    .game-spatial-die-recipe { fill: currentcolor; font-size: 17px; font-weight: 700; paint-order: stroke; stroke: var(--die-text-outline); stroke-width: 3; stroke-linejoin: round; }
     .game-spatial-die-details { fill: #fff; font-size: 15px; font-weight: 600; paint-order: stroke; stroke: #173a34; stroke-width: 4; }
     .game-spatial-die-role { fill: #fff; font-size: 17px; font-weight: 800; paint-order: stroke; stroke: #173a34; stroke-width: 5; }
     .game-spatial-die-captured { opacity: .58; }

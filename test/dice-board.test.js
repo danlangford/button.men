@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   dieAccessibleLabel, dieGeometry, dieSideCount, renderDiceBoard,
 } from '../public/js/dice-board.js';
@@ -27,13 +28,23 @@ test('dice board: equal current sizes use equal geometry regardless of other die
   );
 });
 
-test('dice board: unusual and unresolved sizes use the labeled fallback', () => {
-  assert.deepEqual(dieGeometry({ sides: 7 }), {
-    sides: 7, shape: 'fallback', vertices: 0, scale: 0.92,
-  });
+test('dice board: generated geometry exists for all supported sizes and falls back outside them', () => {
+  const sprite = readFileSync(new URL('../public/assets/mkdie.svg', import.meta.url), 'utf8');
+  const ids = [...sprite.matchAll(/\bid="([^"]+)"/g)].map((match) => match[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  for (let sides = 0; sides <= 99; sides++) {
+    const geometry = dieGeometry({ sides });
+    assert.equal(geometry.asset, sides);
+    assert.ok(ids.includes(`mkdie-d${sides}`));
+    assert.ok(ids.includes(`mkdie-outline-d${sides}`));
+  }
+  assert.equal(dieGeometry({ sides: 7 }).shape, 'faceted');
   assert.deepEqual(dieGeometry({ recipe: 'X' }), {
-    sides: null, shape: 'fallback', vertices: 0, scale: 0.92,
+    sides: null, asset: 0, shape: 'fallback', scale: 0.92,
   });
+  assert.equal(dieGeometry({ sides: 100 }).asset, 0);
+  assert.equal(dieGeometry({ recipe: 0 }).asset, 0);
+  assert.equal(dieGeometry({ recipe: '1' }).asset, 1);
   assert.equal(dieSideCount({ sides: [6, 8] }), 14);
 });
 
@@ -144,4 +155,28 @@ test('dice board: fixed round slots keep surviving dice and captured piles in pl
   const captured = (svg) => descendants(svg).find((element) =>
     element.getAttribute('class')?.includes('game-spatial-die-captured') && element.getAttribute('data-sides') === '4');
   assert.equal(captured(after).getAttribute('transform'), captured(moreCaptures).getAttribute('transform'));
+});
+
+test('dice board: same size dice use the same sprite, independently colored and closer at bottom', () => {
+  const players = [
+    { playerName: 'alice', playerColor: '#aabbcc', activeDieArray: [{ sides: 19, value: 13 }] },
+    { playerName: 'bob', playerColor: '#123456', activeDieArray: [{ sides: 19, value: 4 }] },
+  ];
+  const assertBoard = (bottomPlayerIndex) => {
+    const svg = renderDiceBoard(svgDocument(), players, { bottomPlayerIndex });
+    const all = descendants(svg);
+    const [far, near] = all.filter((die) => die.getAttribute('class')?.includes('game-spatial-die-active'));
+    const art = (die) => die.children.find((child) => child.getAttribute('class') === 'game-spatial-die-art');
+    assert.equal(art(near).getAttribute('href'), '/assets/mkdie.svg#mkdie-d19');
+    assert.equal(art(far).getAttribute('href'), art(near).getAttribute('href'));
+    assert.ok(Number(art(near).getAttribute('width')) > Number(art(far).getAttribute('width')));
+    assert.match(near.getAttribute('style'), new RegExp(`--die-color: ${players[bottomPlayerIndex].playerColor}`));
+    assert.match(far.getAttribute('style'), new RegExp(`--die-color: ${players[1-bottomPlayerIndex].playerColor}`));
+    assert.equal(near.children.find((child) => child.getAttribute('class') === 'game-spatial-die-value').textContent,
+      String(players[bottomPlayerIndex].activeDieArray[0].value));
+    assert.equal(near.children.find((child) => child.getAttribute('class') === 'game-spatial-die-shape').getAttribute('href'),
+      '/assets/mkdie.svg#mkdie-outline-d19');
+  };
+  assertBoard(0);
+  assertBoard(1);
 });
