@@ -264,3 +264,43 @@ test('phone replay keeps tabletop and controls together, with stationary survivi
   await expect(survivor).toHaveAttribute('transform', before);
   await expect(page.locator('.game-spatial-die-captured')).toHaveCount(0);
 });
+
+test('mkdie artwork loads, colors independently, and follows near-side perspective', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto('/');
+  const loaded = page.waitForResponse((response) => response.url().endsWith('/assets/mkdie.svg'));
+  await page.evaluate(async () => {
+    globalThis.window.document.querySelector('#game-view').hidden = false;
+    const { renderGameView } = await import('/js/game-view.js');
+    renderGameView(globalThis.window.document.querySelector('#game-content'), {
+      gameId: 55, gameState: 'ACTIVE', maxWins: 3,
+      playerDataArray: [
+        { playerName: 'alice', playerColor: '#c82a1c', activeDieArray: [{ recipe: 19, sides: 19, value: 13 }] },
+        { playerName: 'bob', playerColor: '#1255ca', activeDieArray: [{ recipe: 19, sides: 19, value: 4 }] },
+      ],
+    });
+  });
+  expect((await loaded).ok()).toBeTruthy();
+  const inspect = () => page.locator('.game-spatial-die-active').evaluateAll((dice) => dice.map((die) => {
+    const art = die.querySelector('.game-spatial-die-art');
+    return {
+      owner: die.getAttribute('data-owner'),
+      color: globalThis.getComputedStyle(art).getPropertyValue('--die-color').trim(),
+      width: art.getBBox().width,
+      href: art.getAttribute('href'),
+      value: die.querySelector('.game-spatial-die-value').textContent,
+    };
+  }));
+  await expect.poll(async () => (await inspect()).every((die) => die.width > 0)).toBeTruthy();
+  const [far, near] = await inspect();
+  expect(near.href).toBe('/assets/mkdie.svg#mkdie-d19');
+  expect(far.href).toBe(near.href);
+  expect(near.width).toBeGreaterThan(far.width);
+  expect(new Set([near.color, far.color])).toEqual(new Set(['#c82a1c', '#1255ca']));
+  expect(new Set([near.value, far.value])).toEqual(new Set(['13', '4']));
+  await page.getByRole('button', { name: 'Flip orientation' }).click();
+  const [newFar, newNear] = await inspect();
+  expect(newNear.owner).toBe(far.owner);
+  expect(newFar.owner).toBe(near.owner);
+  expect(newNear.width).toBeGreaterThan(newFar.width);
+});
